@@ -137,6 +137,7 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-11-30**
+- Messages (errors, confirmations) now show as a floating banner on every tab — before, they were added to the Feedback tab only, so a failed rule save on the Preferences tab was invisible. Adding a rule that already exists says so.
 - Budget at risk only when money will really be left: none when a direct or performance campaign is projected at 98%+ (it will deliver in full) or a PMP at 90%+ (usual PMP finish). Claude doesn't mention budget at risk when there is none.
 - Performance (direct) projections are capped at 100%, like direct.
 - KPIs without a target: the feedback never mentions a missing target (no "no target set", no "vs —"); Factual tone writes just "Metric: value".

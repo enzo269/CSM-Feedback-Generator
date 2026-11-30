@@ -156,6 +156,8 @@ tr:nth-child(even) td{background:var(--cream)}
 .note.err{background:#fff;border:1.5px solid var(--coral)}
 .note.info{background:#fff;border:1px solid var(--g1)}
 .note.ok{background:#fff;border:1px solid var(--black)}
+#toasts{position:fixed;top:16px;left:50%;transform:translateX(-50%);z-index:1000;width:min(560px,calc(100vw - 32px));display:flex;flex-direction:column;gap:8px;pointer-events:none}
+#toasts .note{margin:0;box-shadow:0 6px 24px rgba(0,0,0,.12);pointer-events:auto}
 .stale{background:#fff;border:1.5px solid var(--coral);border-radius:10px;padding:9px 12px;font-size:12px;margin:2px 0 12px}
 .empty{text-align:center;padding:60px 20px;color:var(--grey)}
 .empty em{font-family:'Instrument Serif',serif;font-size:28px;color:var(--black);display:block;margin-bottom:8px}
@@ -741,7 +743,9 @@ function renderFiles() {
 /* ---------- notes ---------- */
 function note(msg, type = "info") {
   const n = document.createElement("div"); n.className = "note " + type; n.textContent = msg;
-  $("#main").prepend(n); setTimeout(() => n.remove(), 9000);
+  // shown on top of whatever tab is open (the Preferences and History tabs don't show #main)
+  let box = $("#toasts"); if (!box) { box = document.createElement("div"); box.id = "toasts"; document.body.appendChild(box); }
+  box.prepend(n); setTimeout(() => n.remove(), 9000);
 }
 
 /* ---------- data fetch ---------- */
@@ -1680,9 +1684,12 @@ function renderRules() {
 async function saveRules() {
   renderRules();
   if (!rulesDoc) { note("Rules can't be saved in this view.", "err"); return; }
-  try { await rulesDoc.set({ rules: state.rules, ts: Date.now() }); } catch (e) { note("Could not save rules: " + (e?.message || e), "err"); }
+  try { await rulesDoc.set({ rules: state.rules, ts: Date.now() }); }
+  catch (e) { console.warn("rules save", e); note(`Could not save the rule (${e?.code || "error"}${e?.message ? ": " + e.message : ""}). Reload the page and try again.`, "err"); }
 }
 function addRules(list) {
+  const dup = list.filter(t => state.rules.some(r => r.text.toLowerCase() === String(t).trim().toLowerCase()));
+  if (dup.length === list.length) { note("This rule is already in your preferences.", "info"); return; }
   list.forEach(t => { t = String(t).trim(); if (t && !state.rules.some(r => r.text.toLowerCase() === t.toLowerCase())) state.rules.push({ text: t, on: true, ts: Date.now() }); });
   saveRules();
 }
