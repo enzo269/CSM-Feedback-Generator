@@ -943,6 +943,10 @@ function kpiActual(name, last) {
 }
 const parsePct = v => { if (v == null || v === "") return null; const x = parseFloat(String(v).replace(",", ".").replace("%", "")); return isNaN(x) ? null : x; };
 
+// Budget at risk only when the projection says money will really be left on the table:
+// direct / performance at 98%+ will finish in full (rounding of the 3-day pace), PMP at 90%+ is the usual finish (fees).
+const FULL_DIRECT = 98, FULL_PMP = 90;
+const noRisk = (type, proj) => proj != null && proj >= (type === "PMP" ? FULL_PMP : FULL_DIRECT);
 function analysePerf(id, P, jira, streakN) {
   const T = P.total || {};
   const daily = P.daily.map(x => ({ dt: x.dt, units: x.spent || 0, goal: P.daily_target, imps: x.imps || 0, ctr: x.imps ? x.clicks / x.imps * 100 : null, vtr: null, vw: null }));
@@ -953,7 +957,7 @@ function analysePerf(id, P, jira, streakN) {
   const deliveredPct = P.budget && T.spent != null ? T.spent / P.budget * 100 : null;
   const last3 = daily.slice(-3).map(d => d.units); const avg3 = last3.length ? last3.reduce((a, b) => a + b, 0) / last3.length : 0;
   const projRaw = P.budget && T.spent != null ? (T.spent + (daysLeft || 0) * avg3) / P.budget * 100 : null;
-  const bar = P.budget && projRaw != null ? P.budget * Math.max(0, 1 - projRaw / 100) : null;
+  const bar = P.budget && projRaw != null && !noRisk("Performance", projRaw) ? P.budget * Math.max(0, 1 - projRaw / 100) : null;
   const kpis = [];
   const kName = (jira?.kpi1 || P.kpi_name || "").trim(), kVal = jira?.kpi1v || P.kpi_target;
   const ctrTot = T.imps ? T.clicks / T.imps * 100 : null;
@@ -975,7 +979,7 @@ function analysePerf(id, P, jira, streakN) {
   const last = { product_line_name: (jira?.summary || P.file || "").split("|").pop().trim(), am: jira?.csm, start_dt: P.start, end_dt: P.end, days_left: daysLeft,
     units_accumulated: T.spent, booked_revenue: P.budget, currency: "EUR", payment_value: P.price, advertiser: (P.file || "").split("__")[1] || "" };
   return { perf: P, avg3, bar, barEur: bar, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm: P.price_type || "dCPC", unitLabel: "€ spend",
-    expectedToDate: pacing ? T.spent / (pacing / 100) : null, type: "Performance", ended, deliveredPct, projected: projRaw, projRaw,
+    expectedToDate: pacing ? T.spent / (pacing / 100) : null, type: "Performance", ended, deliveredPct, projected: projRaw == null ? null : Math.min(projRaw, 100), projRaw,
     name: last.product_line_name, csm: jira?.csm || "" };
 }
 function analyse(id, rows, jira, streakN) {
@@ -998,7 +1002,7 @@ function analyse(id, rows, jira, streakN) {
   let projRaw = null, bar = null, barEur = null;
   if (last.salesforce_configured_units > 0 && last.units_accumulated != null) {
     projRaw = 100 * (last.units_accumulated + Math.max(0, last.days_left || 0) * avg3) / last.salesforce_configured_units;
-    if (last.booked_revenue > 0) {
+    if (last.booked_revenue > 0 && !noRisk(last.deal_type || "Direct", projRaw)) {
       bar = last.booked_revenue * Math.max(0, 1 - projRaw / 100);
       const fx = (last.budget_at_risk > 0 && last.budget_at_risk_eur > 0) ? last.budget_at_risk_eur / last.budget_at_risk : (last.currency === "EUR" ? 1 : null);
       barEur = fx == null ? null : bar * fx;
@@ -1227,7 +1231,7 @@ function renderResults() {
       ${insightsBlock(r)}
       ${chartSVG(r.daily, n)}
       ${r.bench ? `<div class="src">${esc(r.bench.market)} benchmark · ${esc(r.bench.format)}, last ${BENCH_DAYS} days: CTR <b>${pct(r.bench.ctr_pct, 2)}</b>${r.bench.vtr_pct != null ? ` · VTR <b>${pct(r.bench.vtr_pct, 1)}</b>` : ""}${r.bench.viewability_pct != null ? ` · Viewab. <b>${pct(r.bench.viewability_pct, 1)}</b>` : ""} <span title="Impression-weighted average of all ${esc(r.bench.market)} direct campaigns of this format">(all ${esc(r.bench.market)} direct)</span></div>` : ""}
-      <div class="src">${esc(r.type)} · ${r.ended ? `Final delivery: <b>${pct(r.deliveredPct, 0)}</b>` : `Projected delivery: <b>${pct(proj, 0)}</b>${r.type === "Direct" && r.projRaw > 100 ? " (capped — direct stops at 100%, ahead of schedule)" : ""}`}${r.type === "PMP" && L.gross_revenue_spent_ratio != null ? ` · Budget spent: <b>${pct(L.gross_revenue_spent_ratio, 0)}</b>` : ""} · Budget at risk: <b>${r.ended ? "—" : r.barEur != null ? "€" + fmt(r.barEur) : r.bar != null ? fmt(r.bar) + " " + esc(L.currency || "") : "—"}</b> <span title="Projection based on the average of the last 3 days">(3-day avg)</span>${r.truncated ? ` · <b>Daily data limited to the last ${HISTORY_DAYS} days</b> (flight started ${dmy(L.start_dt)}; totals and pacing still cover the whole flight)` : ""} · Sources: <b>BigQuery</b>${r.jira ? ` · <b>Jira ${esc(r.jira.key)}</b>` : ""}${state.files.filter(f => f.target === "all" || f.target === r.id).map(f => ` · <b>${esc(f.name)}</b>`).join("")}</div>
+      <div class="src">${esc(r.type)} · ${r.ended ? `Final delivery: <b>${pct(r.deliveredPct, 0)}</b>` : `Projected delivery: <b>${pct(proj, 0)}</b>${r.type !== "PMP" && r.projRaw > 100 ? " (capped — direct stops at 100%, ahead of schedule)" : ""}`}${r.type === "PMP" && L.gross_revenue_spent_ratio != null ? ` · Budget spent: <b>${pct(L.gross_revenue_spent_ratio, 0)}</b>` : ""} · Budget at risk: <b>${r.ended ? "—" : r.barEur != null ? "€" + fmt(r.barEur) : r.bar != null ? fmt(r.bar) + " " + esc(L.currency || "") : "—"}</b> <span title="Projection based on the average of the last 3 days">(3-day avg)</span>${r.truncated ? ` · <b>Daily data limited to the last ${HISTORY_DAYS} days</b> (flight started ${dmy(L.start_dt)}; totals and pacing still cover the whole flight)` : ""} · Sources: <b>BigQuery</b>${r.jira ? ` · <b>Jira ${esc(r.jira.key)}</b>` : ""}${state.files.filter(f => f.target === "all" || f.target === r.id).map(f => ` · <b>${esc(f.name)}</b>`).join("")}</div>
     </div>`);
   });
   renderFeedbackCard();
@@ -1445,7 +1449,8 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
 ${mode === "end" ? `- Include a section **Where it performed** written as exactly 3 short bullets — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
 - BELGIUM FR / NL: lines with "belgium_fr_nl_shared_budget" are the French and Dutch versions of the same Belgian campaign. Their budget is fluid: we shift volume between FR and NL. Judge delivery and pacing on the COMBINED figures. If the pair is on track, never call one language line under-pacing or at risk; at most say in passing which side carries more volume. Only flag delivery if the combined pacing or projection is behind. KPIs (CTR, VTR…) are still read per line. When both lines are in the data you may cover them in one section headed with both CRM IDs.
-- Delivery rules: DIRECT campaigns never deliver more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
+- BUDGET AT RISK: mention it ONLY when "budget_at_risk_eur" is present. When it's absent there is no budget at risk — don't write "€0 at risk" or "no budget at risk" either. A direct or performance campaign projected at 98% or more will deliver in full (say so: "on track to deliver in full"); a PMP projected at 90% or more is the usual PMP finish, not a risk.
+- Delivery rules: DIRECT and PERFORMANCE campaigns never deliver or spend more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
 - Never recommend changing or adding creatives.
 - Use only the numbers provided. CTR with 2 decimals, other percentages with 1. Big numbers with spaces as thousands separators. Never invent data. If a KPI has no actual value, leave it out.
 - NO TARGET = NO MENTION OF A TARGET: when a KPI has no "target", never write that there is no target, that none was set or agreed, or "vs —"; don't compare it to a target at all. Give its value only if it matters (e.g. against what we usually see), otherwise skip it.

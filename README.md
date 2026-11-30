@@ -137,6 +137,8 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-11-30**
+- Budget at risk only when money will really be left: none when a direct or performance campaign is projected at 98%+ (it will deliver in full) or a PMP at 90%+ (usual PMP finish). Claude doesn't mention budget at risk when there is none.
+- Performance (direct) projections are capped at 100%, like direct.
 - KPIs without a target: the feedback never mentions a missing target (no "no target set", no "vs —"); Factual tone writes just "Metric: value".
 - Belgium FR / NL: the French and Dutch lines of one campaign (same order code, format, buying and flight; language read from the line name: FR, NL, BE FR, BE - NL, BENL…) are paired. The card shows combined delivery, pacing and projection; a line behind is shown ON TRACK · FR + NL when the pair is on track; Claude judges delivery on the combined figures (budgets are fluid).
 - Extra files are now "Client report": the panel says so, report KPIs show "· client report" on the card, and Claude calls them "your report" / "the client report" and keeps them apart from our BigQuery figures.
