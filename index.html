@@ -252,8 +252,8 @@ details summary{cursor:pointer;font-size:12px;color:var(--grey)}
     </div>
 
     <div class="card">
-      <h2>2 · Extra KPIs</h2>
-      <div class="drop" id="drop">Drop PNG, JPG, Excel or CSV here<br>or click to browse<br><span style="font-size:11px">(brand lift, IAS, third-party reports…)</span></div>
+      <h2>2 · Client report</h2>
+      <div class="drop" id="drop">Drop the client's report here<br>PNG, JPG, Excel or CSV — or click to browse<br><span style="font-size:11px">(CM360, DV360, IAS, brand lift…)</span></div>
       <input type="file" id="fileIn" multiple accept=".png,.jpg,.jpeg,.webp,.csv,.xlsx,.xls" hidden>
       <div id="files"></div>
       <label>Free context (optional)</label>
@@ -1121,6 +1121,35 @@ function insightsBlock(r) {
   if (!I && !tac.length && !T && !st) return "";
   return `<details ${open || r.insOpen ? "open" : ""} class="ins" data-crm="${esc(r.id)}" style="margin-top:12px"><summary>Flight insights${S?.length ? " · strategies" : ""}${T ? " · contexts · publishers · devices" : ""}${tac.length ? " · tactics" : ""} ${open ? "(used for the recommendations)" : "(used in the end-of-campaign report)"}</summary>${st}${tg}${wk}${tt}</details>`;
 }
+// Belgium: the French and Dutch lines of one campaign (same order, format and flight) share a fluid budget,
+// so delivery is judged on the pair. Language comes from the line name ("… FR", "BE - NL", "BENL - Antwerp"…).
+function beLang(n) { n = String(n || ""); const t = l => new RegExp(`(^|[\\s_\\-])(BE\\s*-?\\s*)?${l}(?=[\\s_\\-]|$)`, "i").test(n); return t("FR") ? (t("NL") ? null : "FR") : t("NL") ? "NL" : null; }
+function pairBE(results) {
+  const groups = {};
+  results.filter(r => !r.missing && r.last && r.type !== "Performance" && r.last.country_sold === "Belgium").forEach(r => {
+    const L = r.last, nm = String(L.product_line_name || ""), order = nm.match(/ST[A-Z]{2}\d{3,}/)?.[0] || nm.split(/[\s_\-]+(?:BE\s*-?\s*)?(?:FR|NL)(?=[\s_\-]|$)/i)[0], lang = beLang(L.product_line_name);
+    if (!order || !lang) return;
+    (groups[[order, L.product, L.payment_method, day(L.start_dt), day(L.end_dt)].join("|")] ||= []).push({ r, lang });
+  });
+  Object.values(groups).forEach(g => {
+    if (g.length < 2 || !g.some(x => x.lang === "FR") || !g.some(x => x.lang === "NL")) return;
+    const R = g.map(x => x.r), sum = f => R.reduce((a, r) => a + (+f(r) || 0), 0);
+    const booked = sum(r => r.last.salesforce_configured_units), delivered = sum(r => r.last.units_accumulated);
+    const expected = R.every(r => r.expectedToDate > 0) ? sum(r => r.expectedToDate) : null;
+    const ahead = sum(r => r.last.units_accumulated + Math.max(0, r.last.days_left || 0) * r.avg3);
+    const P = { ids: R.map(r => r.id), langs: Object.fromEntries(g.map(x => [x.r.id, x.lang])), booked, delivered,
+      pacing: expected ? delivered / expected * 100 : null, deliveredPct: booked ? delivered / booked * 100 : null,
+      projected: booked ? Math.min(100, ahead / booked * 100) : null, ended: R.every(r => r.ended) };
+    R.forEach(r => {
+      r.pair = P;
+      // the pair is on track: one language line running behind is compensated by the other, not an issue
+      if (!r.ended && P.pacing >= 95 && !r.kpiMiss.length && (r.cls === "s-ko" || r.cls === "s-risk")) {
+        r.status = "ON TRACK · FR + NL"; r.cls = "s-ok"; r.why = [`FR + NL combined pacing ${P.pacing.toFixed(0)}%`, ...r.why.filter(w => !/pacing|below daily goal/.test(w))];
+      }
+    });
+  });
+  return results;
+}
 function prevSnapshot(id) {
   const docs = histDocs.filter(d => d.id !== state.histId && d.snap && d.snap[id]);
   if (!docs.length) return null;
@@ -1183,7 +1212,7 @@ function renderResults() {
       return `<tr><td>${esc(k.label)}</td><td>${fv(ok(k.target) ? k.target : null, u)}</td><td>${fv(ok(k.actual) ? k.actual : null, u)}</td><td class="${good == null ? "" : good ? "d-ok" : "d-ko"}">${dTxt}</td></tr>`;
     }).join("");
     const fileK = state.files.filter(f => (f.target === "all" || f.target === r.id) && f.sheets?.length).flatMap(f => { const c = computeFile(f); return c ? c.kpis.map(k => ({ ...k, file: f.name })) : []; })
-      .map(k => `<tr><td title="${esc(k.how)} · from ${esc(k.file)}">${esc(k.label)} <span class="muted">· report</span></td><td>—</td><td>${fmtU(k.value, k.unit)}</td><td>—</td></tr>`).join("");
+      .map(k => `<tr><td title="${esc(k.how)} · from ${esc(k.file)}">${esc(k.label)} <span class="muted">· client report</span></td><td>—</td><td>${fmtU(k.value, k.unit)}</td><td>—</td></tr>`).join("");
     const del = `<tr><td>${r.type === "Performance" ? "Spend to date (€)" : "Delivery to date (" + esc(r.pm) + ")"}</td><td>${fmt(r.expectedToDate)}</td><td>${fmt(L.units_accumulated)}</td><td class="${r.pacing == null ? "" : r.pacing >= 98 ? "d-ok" : "d-ko"}">${r.pacing == null ? "—" : pct(r.pacing, 0)}</td></tr>`;
     const proj = r.projected;
     main.insertAdjacentHTML("beforeend", `<div class="card">
@@ -1193,6 +1222,7 @@ function renderResults() {
       ${r.staleDays ? `<div class="stale"><b>Data only up to ${dmy(r.dataDate)}</b> — BigQuery hasn't loaded ${r.staleDays === 1 ? dmy(r.expDate) : `the last ${r.staleDays} days (to ${dmy(r.expDate)})`} yet. Delivery, pacing and KPIs below are ${r.staleDays} day${r.staleDays > 1 ? "s" : ""} behind: check before sending, or regenerate later.</div>` : ""}
       <table><tr><th>KPI</th><th>Target</th><th>Actual</th><th>Gap</th></tr>${del}${rowsK}${fileK}</table>
       ${perfBlock(r)}
+      ${r.pair ? `<div class="src">Belgium FR + NL · shared budget with ${r.pair.ids.filter(i => i !== r.id).map(i => `${esc(i)} (${r.pair.langs[i]})`).join(", ")}: ${r.pair.ended ? `final delivery <b>${pct(r.pair.deliveredPct, 0)}</b>` : `delivered <b>${fmt(r.pair.delivered)}</b> / ${fmt(r.pair.booked)} · combined pacing <b>${r.pair.pacing == null ? "—" : pct(r.pair.pacing, 0)}</b> · projected <b>${pct(r.pair.projected, 0)}</b>`}</div>` : ""}
       ${sinceBlock(r)}
       ${insightsBlock(r)}
       ${chartSVG(r.daily, n)}
@@ -1340,11 +1370,13 @@ function buildPrompt() {
       flight: `${day(L.start_dt)} → ${day(L.end_dt)}`, days_left: L.days_left,
       data_freshness_warning: r.staleDays ? `BigQuery data only goes up to ${r.dataDate} (expected up to ${r.expDate}): the last ${r.staleDays} day(s) are not loaded yet, so delivered units, pacing and KPIs are behind reality` : undefined,
       daily_data_note: r.truncated ? `daily data only covers the last ${HISTORY_DAYS} days of the flight; cumulative totals cover the whole flight` : undefined,
+      belgium_fr_nl_shared_budget: r.pair ? { language_of_this_line: r.pair.langs[r.id], paired_crm_ids: r.pair.ids.filter(i => i !== r.id), combined_booked_units: r.pair.booked, combined_delivered_units: r.pair.delivered,
+        combined_pacing_pct: r.pair.pacing == null ? undefined : +r.pair.pacing.toFixed(1), combined_projected_delivery_pct: r.pair.ended ? undefined : r.pair.projected && +r.pair.projected.toFixed(1), combined_final_delivered_pct: r.pair.ended ? r.pair.deliveredPct && +r.pair.deliveredPct.toFixed(1) : undefined } : undefined,
       booked_units: L.salesforce_configured_units, delivered_units_to_date: L.units_accumulated,
       pacing_pct_to_date: r.pacing, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
       budget_at_risk_eur: r.ended || r.barEur == null ? undefined : Math.round(r.barEur), // booked revenue not delivered if the last-3-days average pace continues
       avg_daily_units_last_3_days: Math.round(r.avg3), consecutive_days_below_daily_goal: r.streak,
-      kpis: r.kpis.map(k => ({ kpi: k.label, target: k.target, actual: k.actual, unit: k.unit || "%", lower_is_better: k.lowerBetter || undefined })),
+      kpis: r.kpis.map(k => ({ kpi: k.label, target: k.target ?? undefined, actual: k.actual, unit: k.unit || "%", lower_is_better: k.lowerBetter || undefined })),
       focus_period_avg: { ctr_pct: avg("ctr"), vtr_pct: avg("vtr"), viewability_pct: avg("vw") },
       market_benchmark: r.bench ? { market: r.bench.market, scope: `all ${r.bench.market} direct ${r.bench.format} campaigns, last ${BENCH_DAYS} days, impression-weighted`, ctr_pct: r.bench.ctr_pct, vtr_pct: r.bench.vtr_pct ?? undefined, viewability_pct: r.bench.viewability_pct ?? undefined } : undefined,
       daily: (mode === "end" ? d : d.slice(-10)).map(x => ({ dt: x.dt, units: x.units, goal: x.goal, ctr: x.ctr && +x.ctr.toFixed(2), vtr: x.vtr && +x.vtr.toFixed(1), vw: x.vw && +x.vw.toFixed(1) })),
@@ -1373,7 +1405,7 @@ function buildPrompt() {
   const toneTxt = {
     "Short": `SHORT — the CSM reads it in 15 seconds. Per campaign: ONE or TWO sentences giving the verdict and the single most important reason, with at most 2 figures. No bullets. Whole message under ${mode === "end" ? 160 : 90} words + ${mode === "end" ? 50 : 30} words per extra campaign. The mandatory Strategies bullets are the only exception to these limits.`,
     "Detailed": `DETAILED — a real narrative. Per campaign: a short paragraph that tells the story (how it's going, why, what it means for the client, what we're watching or what we learned), then ${mode === "end" ? "the where-it-worked paragraph and the recommendations" : "nothing else"}. Explain causes when the data shows them (e.g. a weekend dip, a context driving clicks). Max 5 figures per campaign, each one interpreted.`,
-    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. Per campaign, a "- " bullet per key metric (the ones that matter, not all of them) in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / expected). Then one plain sentence with the conclusion. No greeting fluff beyond "Hi <name>,".`
+    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. Per campaign, a "- " bullet per key metric (the ones that matter, not all of them) in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / expected), or just "Metric: value" when that metric has no target. Then one plain sentence with the conclusion. No greeting fluff beyond "Hi <name>,".`
   }[state.tone] || "";
   const sig = AUTHOR;
   return `You are ${sig}, ${ROLE} at Seedtag. Write a campaign status feedback for the CSM(s), to be posted as a comment in Jira.
@@ -1394,13 +1426,13 @@ WRITING STYLE — this is the most important part:
 - Greet the CSM(s) by first name (from "csm"). One consolidated message, with one section per CRM ID, headed like: **CRM_ID · short campaign name — status** (status in plain words: on track / under pacing / to watch / not started / ended).
 - Put the important figures in **bold** (pacing %, delivered vs booked, KPI actual vs target, days left, budget at risk). Don't bold everything — only the numbers that matter.
 ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
-- 1 sentence overall summary, then per campaign 2–4 short lines: pacing to date and days left, KPIs vs targets (above/below and by how much), any notable trend in the focus period, anything from extra files.
+- 1 sentence overall summary, then per campaign 2–4 short lines: pacing to date and days left, KPIs vs targets (above/below and by how much), any notable trend in the focus period, anything from the client's report.
 - DATA FRESHNESS: when a campaign has data_freshness_warning, do NOT call it under-pacing or at risk on delivery alone. Say the latest figures available are up to that date and that the missing day(s) are not loaded yet; keep pacing statements cautious.
 - Under pacing = delivered below the daily goal for several consecutive days (consecutive_days_below_daily_goal). State it plainly with the figure.
 - NO recommendations in a mid-flight update. Only state facts; if something needs attention, say we're keeping an eye on it.
 - The closing line is the forward-looking one (what we're watching / next update).` : `TYPE: END-OF-CAMPAIGN REPORT — precise, covering the whole flight.
 - Opening: 1–2 sentence overall verdict.
-- Per campaign: final delivery vs booking, each KPI final vs target (above/below and by how much), how delivery and KPIs evolved over the flight (start, middle, end — use the daily data), notable highs/lows, and anything from extra files.
+- Per campaign: final delivery vs booking, each KPI final vs target (above/below and by how much), how delivery and KPIs evolved over the flight (start, middle, end — use the daily data), notable highs/lows, and anything from the client's report.
 - Then a final section **Recommendations for next time**: 2–3 bullets, built from these levers (use the ones the data supports, in this order of priority):
   1. Capitalise on what worked: name the strategies, contexts, publishers or devices that performed best and suggest leaning on them next time.
   2. Add formats: if the campaign was display, suggest adding video or CTV; if it was video, suggest adding display or CTV (pick what fits; never suggest the same format again as a "new" one).
@@ -1412,9 +1444,11 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
 - PERFORMANCE campaigns ("performance_internal_report" present): use those figures as the main source — impressions, clicks, client spend vs budget (spent %), CPC/CPM, and the KPI (visits or qualified visits) with CPV when there are visits. "pacing_index" is spend pacing vs plan (negative = behind). Never mention media cost or margin.
 ${mode === "end" ? `- Include a section **Where it performed** written as exactly 3 short bullets — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
+- BELGIUM FR / NL: lines with "belgium_fr_nl_shared_budget" are the French and Dutch versions of the same Belgian campaign. Their budget is fluid: we shift volume between FR and NL. Judge delivery and pacing on the COMBINED figures. If the pair is on track, never call one language line under-pacing or at risk; at most say in passing which side carries more volume. Only flag delivery if the combined pacing or projection is behind. KPIs (CTR, VTR…) are still read per line. When both lines are in the data you may cover them in one section headed with both CRM IDs.
 - Delivery rules: DIRECT campaigns never deliver more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
 - Never recommend changing or adding creatives.
-- Use only the numbers provided. CTR with 2 decimals, other percentages with 1. Big numbers with spaces as thousands separators. Never invent data. If a KPI has no actual value or no target, leave it out.
+- Use only the numbers provided. CTR with 2 decimals, other percentages with 1. Big numbers with spaces as thousands separators. Never invent data. If a KPI has no actual value, leave it out.
+- NO TARGET = NO MENTION OF A TARGET: when a KPI has no "target", never write that there is no target, that none was set or agreed, or "vs —"; don't compare it to a target at all. Give its value only if it matters (e.g. against what we usually see), otherwise skip it.
 - Jira markdown only: **bold**, line breaks, "- " bullets. No # headings, no tables.
 - LENGTH/TONE: ${toneTxt}
 - ${mode === "end" ? "Period: whole flight." : "Focus period: " + (period === "flight" ? "whole flight" : "last " + period + " days") + "."} Today is ${isoDaysAgo(0)}; data is up to yesterday.
@@ -1428,8 +1462,8 @@ ${(() => {
 })()}
 CAMPAIGN DATA (JSON)
 ${JSON.stringify(data, null, 1)}
-${tables ? "\nEXTRA KPI FILES\n" + tables : ""}
-${imgs ? "\nATTACHED IMAGES (extra KPIs, read them)\n" + imgs : ""}
+${tables || imgs ? "\nCLIENT REPORT — the files below are the CLIENT'S OWN reporting (their ad server or third-party measurement: CM360, DV360, IAS, brand lift…), not Seedtag data. Call it \"your report\" / \"the client report\" (never \"extra file\" or the file name). When its figures differ from ours (BigQuery), quote theirs as theirs and don't merge the two; a small gap between ad servers is normal and not worth commenting on.\n" : ""}${tables ? "\nCLIENT REPORT FILES\n" + tables : ""}
+${imgs ? "\nCLIENT REPORT IMAGES (read them)\n" + imgs : ""}
 ${$("#ctx").value.trim() ? "\nFREE CONTEXT FROM OPS\n" + $("#ctx").value.trim() : ""}`;
 }
 async function writeFeedback() {
@@ -1934,6 +1968,7 @@ async function run(opts = {}) {
       if (res.missing && cubeDown) res.cubeDown = true;
       return res;
     });
+    pairBE(state.results);
     const wantEnd = $("#mode").value === "end" || ($("#mode").value === "auto" && state.results.filter(x => !x.missing).every(x => x.ended));
     const tgt = state.results.filter(x => !x.missing && x.type !== "Performance" && (x.ended || wantEnd));
     const se = state.results.filter(x => !x.missing && x.type !== "Performance");
