@@ -141,6 +141,11 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - No comparison with the previous update in the feedback any more (the "Since last update" line stays on the card, for you only).
 - Rule "+" button: always answers — "Rule added", an error with its code, a notice after 10 s if the database doesn't answer, or "type the rule first".
 
+- Factual feedbacks tightened: no summary sentence or per-campaign opening line (the header carries the status), one Delivery bullet with delivered, pacing and projection together, a conclusion only when it adds something.
+- Header status and text can't contradict each other; a campaign behind to date but projected to deliver in full (98% direct, 90% PMP) and with no KPI below target is now ON TRACK.
+- Empty sections are dropped ("Where it performed" without targeting data, no "no data available" lines). Strategies left out when there is a single one; an even split is one line.
+- "What we usually see" benchmark only for the main KPI, quoted once. No CTR on CTV.
+
 **2026-12-01**
 - Ended campaigns below 100% are no longer "on track": status shows one decimal (99.4%, never rounded up to 100%), the card says "under-delivered", the prompt gets the shortfall in units and a rule to say so.
 - No day-by-day story in feedbacks: no first-day volume vs goal, no "on or above goal from <date>", no CTR trend over time. Cumulative figures only; the daily data only backs the end-report recommendations.

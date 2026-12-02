@@ -1057,7 +1057,9 @@ function analyse(id, rows, jira, streakN) {
     kpis.push({ label: "Second KPI · " + jira.kpi2, target: parsePct(jira.kpi2v), actual: a?.val ?? null, unit: "%", src: "Jira" });
   }
   // add other standard metrics as info
+  const isCTV = /ctv|connected tv/i.test(last.product || "");
   [["CTR", "ctr_accumulated"], ["Video completion", "vtr_accumulated"], ["Viewability", "vw_accumulated"]].forEach(([l, k]) => {
+    if (l === "CTR" && isCTV) return; // nobody clicks on a TV: CTR means nothing on CTV
     if (last[k] != null && !kpis.some(x => x.label.toLowerCase().includes(l.toLowerCase().split(" ")[0].slice(0,4)))) kpis.push({ label: l, target: null, actual: last[k], unit: "%", src: "BigQuery" });
   });
   const kpiMiss = kpis.filter(k => k.target != null && k.actual != null && k.actual < k.target);
@@ -1069,8 +1071,8 @@ function analyse(id, rows, jira, streakN) {
   if (!started && !ended) { status = "NOT STARTED"; cls = "s-na"; }
   else if (ended) { status = `ENDED · ${deliveredPct == null ? "" : endPct(deliveredPct) + " delivered"}`; cls = "s-end"; if (deliveredPct != null && deliveredPct < 99.95 && (last.deal_type || "Direct") !== "PMP") why.push(`ended at ${endPct(deliveredPct)} of booking, under-delivered`); }
   else if (streak >= streakN) { status = `UNDER PACING · ${streak} days`; cls = "s-ko"; }
-  else if ((pacing != null && pacing < 95) || kpiMiss.length) { status = "TO WATCH"; cls = "s-risk"; }
-  else { status = "ON TRACK"; cls = "s-ok"; }
+  else if (kpiMiss.length || (pacing != null && pacing < 95 && !noRisk(type, projRaw))) { status = "TO WATCH"; cls = "s-risk"; }
+  else { status = "ON TRACK"; cls = "s-ok"; if (pacing != null && pacing < 95) why.push(`behind to date but projected at ${Math.min(100, projRaw).toFixed(0)}% at the current pace`); }
   const expectedToDate = pacing ? last.units_accumulated / (pacing / 100) : null;
   // flight started before the history window: daily data (chart, weekly insights) only covers the last HISTORY_DAYS days
   const truncated = !!day(last.start_dt) && day(last.start_dt) < isoDaysAgo(HISTORY_DAYS);
@@ -1188,6 +1190,14 @@ function pairBE(results) {
     });
   });
   return results;
+}
+// the campaign's main KPI: its first KPI when it's CTR / VTR / viewability, else VTR for video and CTR for display (never CTR on CTV)
+function mainMetric(r) {
+  const k = String(r.last?.first_kpi || r.jira?.kpi1 || "").toLowerCase(), pr = String(r.last?.product || "");
+  if (k.includes("viewab")) return "viewability";
+  if (/complet|vtr|vcr/.test(k)) return "vtr";
+  if (k.includes("ctr") && !/ctv/i.test(pr)) return "ctr";
+  return /video|ctv/i.test(pr) ? "vtr" : "ctr";
 }
 function prevSnapshot(id) {
   const docs = histDocs.filter(d => d.id !== state.histId && d.snap && d.snap[id]);
@@ -1419,16 +1429,19 @@ function buildPrompt() {
       avg_daily_units_last_3_days: Math.round(r.avg3), consecutive_days_below_daily_goal: r.streak,
       kpis: r.kpis.map(k => ({ kpi: k.label, target: k.target ?? undefined, actual: k.actual, unit: k.unit || "%", lower_is_better: k.lowerBetter || undefined })),
       focus_period_avg: { ctr_pct: avg("ctr"), vtr_pct: avg("vtr"), viewability_pct: avg("vw") },
-      market_benchmark: r.bench ? { market: r.bench.market, scope: `all ${r.bench.market} direct ${r.bench.format} campaigns, last ${BENCH_DAYS} days, impression-weighted`, ctr_pct: r.bench.ctr_pct, vtr_pct: r.bench.vtr_pct ?? undefined, viewability_pct: r.bench.viewability_pct ?? undefined } : undefined,
+      // benchmark for the campaign's main KPI only (first KPI, else VTR for video / CTR for display), so it's quoted once, not on every line
+      market_benchmark: r.bench ? (() => { const m = mainMetric(r), v = r.bench[m + "_pct"]; return v == null ? undefined
+        : { market: r.bench.market, scope: `all ${r.bench.market} direct ${r.bench.format} campaigns, last ${BENCH_DAYS} days, impression-weighted`, metric: { ctr: "CTR", vtr: "VTR", viewability: "viewability" }[m], value_pct: v }; })() : undefined,
       daily: (mode === "end" ? d : d.slice(-10)).map(x => ({ dt: x.dt, units: x.units, goal: x.goal, ctr: x.ctr && +x.ctr.toFixed(2), vtr: x.vtr && +x.vtr.toFixed(1), vw: x.vw && +x.vw.toFixed(1) })),
       jira_brief: r.jira?.brief?.slice(0, 800),
       flight_insights: mode === "end" ? flightInsights(r) || undefined : undefined,
-      targeting_insights: mode === "end" && r.targeting ? tgtView(r, 10) : undefined,
-      strategy_kpi_metric: r.strategies?.length ? (() => { const k = String(r.last.first_kpi || r.jira?.kpi1 || "").toLowerCase();
+      targeting_insights: mode === "end" && r.targeting ? (V => V && (V.contexts.length || V.publishers.length || V.devices.length) ? V : undefined)(tgtView(r, 10)) : undefined,
+      strategy_kpi_metric: r.strategies?.length > 1 ? (() => { const k = String(r.last.first_kpi || r.jira?.kpi1 || "").toLowerCase();
         return k.includes("ctr") ? "CTR" : /complet|vtr|vcr/.test(k) ? "VTR" : k.includes("viewab") ? "viewability" : r.strategies.some(x => x.vcr_pct != null) ? "VTR" : "CTR"; })() : undefined,
       pmp_deals: r.deals ? { deals_total: r.deals.length, deals_delivering: r.deals.filter(d => d.delivering).length,
         deals: r.deals.map(d => ({ deal: d.label, share_of_impressions_pct: d.share_pct, impressions: d.imps, delivering_last_3_days: d.delivering })) } : undefined,
-      buying_engine_strategies: r.strategies?.length ? r.strategies.slice(0, 10).map(s => ({ strategy: s.name, share_pct: s.share_pct, ctr_pct: s.ctr_pct, viewability_pct: s.viewability_pct, vtr_pct: s.vcr_pct })) : undefined,
+      strategies_even_split: r.strategies?.length > 1 && Math.max(...r.strategies.map(x => x.share_pct)) - Math.min(...r.strategies.map(x => x.share_pct)) <= 3 || undefined,
+      buying_engine_strategies: r.strategies?.length > 1 ? r.strategies.slice(0, 10).map(s => ({ strategy: s.name, share_pct: s.share_pct, ctr_pct: s.ctr_pct, viewability_pct: s.viewability_pct, vtr_pct: s.vcr_pct })) : undefined,
       performance_internal_report: r.perf ? {
         price_type: r.perf.price_type, price: r.perf.price, kpi: r.perf.kpi_name, kpi_target: r.perf.kpi_target, budget_eur: r.perf.budget,
         totals: r.perf.total, pacing_index_total: r.perf.pacing_index_total, pacing_index_yesterday: r.perf.pacing_index_yesterday, pacing_label: r.perf.pacing_label,
@@ -1447,7 +1460,7 @@ function buildPrompt() {
   const toneTxt = {
     "Short": `SHORT — the CSM reads it in 15 seconds. Per campaign: ONE or TWO sentences giving the verdict and the single most important reason, with at most 2 figures. No bullets. Whole message under ${mode === "end" ? 160 : 90} words + ${mode === "end" ? 50 : 30} words per extra campaign. The mandatory Strategies bullets are the only exception to these limits.`,
     "Detailed": `DETAILED — a real narrative. Per campaign: a short paragraph that tells the story (how it's going, why, what it means for the client, what we're watching or what we learned), then ${mode === "end" ? "the where-it-worked paragraph and the recommendations" : "nothing else"}. Explain causes when the data shows them (e.g. a weekend dip, a context driving clicks). Max 5 figures per campaign, each one interpreted.`,
-    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. Per campaign, a "- " bullet per key metric (the ones that matter, not all of them) in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / expected; for an ENDED campaign below 100% delivery the verdict is "under-delivered", never "on track"), or just "Metric: value" when that metric has no target. Then one plain sentence with the conclusion. No greeting fluff beyond "Hi <name>,".`
+    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. No overall summary sentence after the greeting and no opening sentence under each campaign header: the header already gives the status. Per campaign, "- " bullets only for the metrics that matter, in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / expected; for an ENDED campaign below 100% delivery the verdict is "under-delivered", never "on track"), or just "Metric: value" when that metric has no target. Delivery is ONE bullet that carries delivered vs booked, pacing and (if live) projection together, e.g. "- Delivery: **175 369** of 1.8M, pacing **98.7%**, projected **98.7%** → on track" — never a separate pacing bullet and projection bullet. After the bullets, a conclusion sentence ONLY if it adds something the bullets don't say (a cause, what we're watching); never one that restates them ("Delivery is on track and VTR is above target"). No greeting fluff beyond "Hi <name>,".`
   }[state.tone] || "";
   const sig = AUTHOR;
   return `You are ${sig}, ${ROLE} at Seedtag. Write a campaign status feedback for the CSM(s), to be posted as a comment in Jira.
@@ -1468,23 +1481,25 @@ WRITING STYLE — this is the most important part:
 - Greet the CSM(s) by first name (from "csm"). One consolidated message, with one section per CRM ID, headed like: **CRM_ID · short campaign name — status** (status in plain words: on track / under pacing / to watch / not started / ended).
 - Put the important figures in **bold** (pacing %, delivered vs booked, KPI actual vs target, days left, budget at risk). Don't bold everything — only the numbers that matter.
 ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
-- 1 sentence overall summary, then per campaign 2–4 short lines: pacing to date and days left, KPIs vs targets (above/below and by how much), anything from the client's report.
+- ${state.tone === "Factual" ? "No overall summary sentence;" : "1 sentence overall summary, then"} per campaign 2–4 short lines: pacing to date and days left, KPIs vs targets (above/below and by how much), anything from the client's report.
 - DATA FRESHNESS: when a campaign has data_freshness_warning, do NOT call it under-pacing or at risk on delivery alone. Say the latest figures available are up to that date and that the missing day(s) are not loaded yet; keep pacing statements cautious.
 - Under pacing = delivered below the daily goal for several consecutive days (consecutive_days_below_daily_goal). State it plainly with the figure.
 - NO recommendations in a mid-flight update. Only state facts; if something needs attention, say we're keeping an eye on it.
 - The closing line is the forward-looking one (what we're watching / next update).` : `TYPE: END-OF-CAMPAIGN REPORT — precise, covering the whole flight.
-- Opening: 1–2 sentence overall verdict.
+- ${state.tone === "Factual" ? "No opening summary: go straight to the first campaign." : "Opening: 1–2 sentence overall verdict."}
 - Per campaign: final delivery vs booking, each KPI final vs target (above/below and by how much), and anything from the client's report.
 - Then a final section **Recommendations for next time**: 2–3 bullets, built from these levers (use the ones the data supports, in this order of priority):
   1. Capitalise on what worked: name the strategies, contexts, publishers or devices that performed best and suggest leaning on them next time.
   2. Add formats: if the campaign was display, suggest adding video or CTV; if it was video, suggest adding display or CTV (pick what fits; never suggest the same format again as a "new" one).
   3. More budget next time: ONLY if delivery went fine (fully delivered, no pacing issues) — say the campaign had room to scale.
   NEVER recommend changing or adding creatives. No other generic advice.`}
-- STRATEGIES (mandatory): if "buying_engine_strategies" is present (campaign served on Buying Engine), ALWAYS give the strategy data in the campaign's section, whatever the type, tone or preferences — the preferences about leaving out metrics do not apply to it. Write a line "**Strategies:**" followed by one "- " bullet per strategy, biggest first: "- **<strategy name>**: <share_pct>% of impressions · <KPI metric> <value>" where the KPI metric is "strategy_kpi_metric" (fall back to CTR for display, VTR for video). Then one short sentence saying which strategy carries the volume and which performs best on the KPI. Use the strategy names exactly as given.${mode === "end" ? ' In the end report, also add a 4th bullet "- **Strategies:** …" in Where it performed.' : ""}
-- BENCHMARK: if "market_benchmark" is present, compare the campaign's main KPI to it in ONE short clause where it adds meaning (e.g. "VTR is **81.7%**, above the 72% we usually see on BNL video"). Say "what we usually see on <format> in <market>" (market = "market" field: BNL or France), never "benchmark data". Only for the KPI that matters; skip it when the gap is tiny (under ~5% relative) or when the campaign has no such metric.
+- STRATEGIES (mandatory): if "buying_engine_strategies" is present (campaign served on Buying Engine), ALWAYS give the strategy data in the campaign's section, whatever the type, tone or preferences — the preferences about leaving out metrics do not apply to it. Write a line "**Strategies:**" followed by one "- " bullet per strategy, biggest first: "- **<strategy name>**: <share_pct>% of impressions · <KPI metric> <value>" where the KPI metric is "strategy_kpi_metric" (fall back to CTR for display, VTR for video). Then one short sentence saying which strategy carries the volume and which performs best on the KPI. When "strategies_even_split" is true, the volume is split evenly by design: instead of the bullets write ONE line "**Strategies** (even split): <name> <KPI> <value> · <name> <KPI> <value> · …", best first, and don't comment on the volume. Use the strategy names exactly as given. When "buying_engine_strategies" is absent (no strategy or a single one), say nothing about strategies.${mode === "end" ? ' In the end report, also add a 4th bullet "- **Strategies:** …" in Where it performed.' : ""}
+- BENCHMARK: "market_benchmark" is given for the campaign's main KPI only ("metric"). Compare that KPI to it ONCE, in one short clause, where it adds meaning (e.g. "VTR is **81.7%**, above the 72% we usually see on BNL video"). Say "what we usually see on <format> in <market>", never "benchmark data". Never compare any other metric to what we usually see. Skip it when the gap is tiny (under ~5% relative).
 - PERFORMANCE campaigns ("performance_internal_report" present): use those figures as the main source — impressions, clicks, client spend vs budget (spent %), CPC/CPM, and the KPI (visits or qualified visits) with CPV when there are visits. "pacing_index" is spend pacing vs plan (negative = behind). Never mention media cost or margin.
-${mode === "end" ? `- Include a section **Where it performed** written as exactly 3 short bullets — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
+${mode === "end" ? `- Only when "targeting_insights" is present, include a section **Where it performed** written as up to 3 short bullets (drop a bullet whose list is empty) — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
+- STATUS CONSISTENCY: the status in each header is "status_computed" in plain words. Nothing in the section may contradict it: if the header says "to watch", say what is to watch (the KPI below target, the pace) and never conclude that the campaign is "on track"; if it says "on track", don't call it behind or at risk (a campaign behind to date but projected to deliver in full is on track: say it's catching up).
+- EMPTY = LEFT OUT: never write a line, bullet or section to say data is missing ("no context data available", "no device split"). If a section has nothing to show, drop the whole section, heading included.
 - PMP DEALS: when "pmp_deals" is present (the campaign runs on several deals), add one short line in the campaign's section: how many deals are delivering out of the total, the share of impressions of each delivering deal (biggest first, names as given), and name any deal that isn't delivering (e.g. "**2 of 3 deals delivering:** Contexts **72%**, Audience **28%** · Retargeting isn't delivering"). When "pmp_deals" is absent (single deal), never mention deals.
 - BELGIUM FR / NL: lines with "belgium_fr_nl_shared_budget" are the French and Dutch versions of the same Belgian campaign. Their budget is fluid: we shift volume between FR and NL. Judge delivery and pacing on the COMBINED figures. If the pair is on track, never call one language line under-pacing or at risk; at most say in passing which side carries more volume. Only flag delivery if the combined pacing or projection is behind. KPIs (CTR, VTR…) are still read per line. When both lines are in the data you may cover them in one section headed with both CRM IDs.
 - BUDGET AT RISK: mention it ONLY when "budget_at_risk_eur" is present. When it's absent there is no budget at risk — don't write "€0 at risk" or "no budget at risk" either. A direct or performance campaign projected at 98% or more will deliver in full (say so: "on track to deliver in full"); a PMP projected at 90% or more is the usual PMP finish, not a risk.
