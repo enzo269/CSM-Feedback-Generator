@@ -136,6 +136,11 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - Buying Engine strategies are always given in the feedback (one bullet per strategy with share and KPI metric).
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
+**2026-12-02**
+- PMP lines running on several deals: the card and the feedback show how many deals are delivering, each deal's share of impressions, and which deal isn't delivering (no impressions in the last 3 days with data; for an ended flight, none at all). Source: `pmp_deal_delivery_tz`. A single deal is never mentioned.
+- No comparison with the previous update in the feedback any more (the "Since last update" line stays on the card, for you only).
+- Rule "+" button: always answers — "Rule added", an error with its code, a notice after 10 s if the database doesn't answer, or "type the rule first".
+
 **2026-12-01**
 - Ended campaigns below 100% are no longer "on track": status shows one decimal (99.4%, never rounded up to 100%), the card says "under-delivered", the prompt gets the shortfall in units and a rule to say so.
 - No day-by-day story in feedbacks: no first-day volume vs goal, no "on or above goal from <date>", no CTR trend over time. Cumulative figures only; the daily data only backs the end-report recommendations.

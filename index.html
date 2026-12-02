@@ -915,6 +915,36 @@ async function fetchStrategies(r) {
     .sort((x, y) => y.imps - x.imps);
 }
 
+// PMP deals of one CRM ID over the flight: impressions per deal, share, and whether each deal still delivers (last 3 days with data)
+async function fetchDeals(r) {
+  const D = "pmp_deal_delivery_tz.";
+  const start = day(r.last.start_dt), end = day(r.last.end_dt) && day(r.last.end_dt) < isoDaysAgo(1) ? day(r.last.end_dt) : isoDaysAgo(1);
+  if (!start || start > end) return null;
+  let rows = await call(CUBE_SRV, "run_query", { query: { dimensions: [D + "deal_id", D + "deal_name", D + "platform"], measures: [D + "impressions"],
+    timeDimensions: [{ dimension: D + "dt", granularity: "day", dateRange: [start, end] }], filters: [{ member: D + "salesforce_crm_id", operator: "equals", values: [r.id] }], limit: 5000 } });
+  if (rows && !Array.isArray(rows)) rows = rows.rows || rows.data || [];
+  const g = (x, k) => x["pmp_deal_delivery_tz__" + k] ?? x[D + k];
+  const agg = {}; let lastDt = "";
+  (rows || []).forEach(x => { const id = g(x, "deal_id"); if (!id) return; const dt = day(g(x, "dt_day") ?? g(x, "dt")) || "";
+    const a = agg[id] ||= { id, name: g(x, "deal_name") || "", platform: g(x, "platform") || "", imps: 0, byDay: {} };
+    const n = +g(x, "impressions") || 0; a.imps += n; if (dt) { a.byDay[dt] = (a.byDay[dt] || 0) + n; if (dt > lastDt) lastDt = dt; } });
+  const L = Object.values(agg); if (L.length < 2) return null; // one deal: nothing to say
+  // readable label: the parts of the deal name that differ between this CRM ID's deals (e.g. CONTEXTS / AUDIENCE), else platform, else deal id
+  const parts = L.map(d => d.name.split("__"));
+  const diff = i => new Set(parts.map(p => p[i] || "")).size > 1;
+  const recent = lastDt ? [0, 1, 2].map(k => new Date(new Date(lastDt) - k * 864e5).toISOString().slice(0, 10)) : [];
+  const tot = L.reduce((t, d) => t + d.imps, 0);
+  return L.map((d, j) => {
+    let label = parts[j].filter((x, i) => x && diff(i) && !/^(DEAL|P\d+)$/.test(x)).join(" · ");
+    if (!label || new Set(L.map((e, k) => parts[k].filter((x, i) => x && diff(i)).join())).size < L.length) label = [label, d.platform].filter(Boolean).join(" · ");
+    if (new Set(L.map(e => e.platform)).size === L.length && !label.includes(d.platform)) label = [label, d.platform].filter(Boolean).join(" · ");
+    const last3 = recent.reduce((t, k) => t + (d.byDay[k] || 0), 0);
+    label = label.replace(/\b[A-Z][A-Z0-9&-]{2,}\b/g, w => w[0] + w.slice(1).toLowerCase()); // CONTEXTS -> Contexts
+    // an ended flight: "delivering" means it delivered at all; a live one: it delivered in the last 3 days with data
+    return { id: d.id, label: label || d.id, platform: d.platform, imps: d.imps, share_pct: tot ? +(d.imps / tot * 100).toFixed(1) : 0, delivering: r.ended ? d.imps > 0 : last3 > 0, last3 };
+  }).sort((a, b) => b.imps - a.imps);
+}
+
 async function fetchPmp(ids) {
   const Q = "pmp_product_line_delivery_tz.";
   const dims = ["salesforce_crm_id","product_line_name","am","adops","advertiser","agency","product","payment_method","payment_value","booked_revenue","currency","first_kpi","first_kpi_value","start_dt","end_dt","days_left","salesforce_configured_impressions","impressions_accumulated","impressions_goal","impressions_pacing_ratio","adserver_ctr_accumulated","adserver_vtr_accumulated","adserver_vw_accumulated","budget_at_risk","budget_at_risk_eur","gross_revenue_spent_ratio","gross_revenue_accumulated","operational_status","country_sold"].map(d => Q + d);
@@ -1231,6 +1261,7 @@ function renderResults() {
       ${r.staleDays ? `<div class="stale"><b>Data only up to ${dmy(r.dataDate)}</b> — BigQuery hasn't loaded ${r.staleDays === 1 ? dmy(r.expDate) : `the last ${r.staleDays} days (to ${dmy(r.expDate)})`} yet. Delivery, pacing and KPIs below are ${r.staleDays} day${r.staleDays > 1 ? "s" : ""} behind: check before sending, or regenerate later.</div>` : ""}
       <table><tr><th>KPI</th><th>Target</th><th>Actual</th><th>Gap</th></tr>${del}${rowsK}${fileK}</table>
       ${perfBlock(r)}
+      ${r.deals ? `<div class="src">${r.deals.filter(d => d.delivering).length} of ${r.deals.length} deals delivering · ${r.deals.map(d => `${esc(d.label)} <b>${pct(d.share_pct, 0)}</b>${d.delivering ? "" : " (not delivering)"}`).join(" · ")}</div>` : ""}
       ${r.pair ? `<div class="src">Belgium FR + NL · shared budget with ${r.pair.ids.filter(i => i !== r.id).map(i => `${esc(i)} (${r.pair.langs[i]})`).join(", ")}: ${r.pair.ended ? `final delivery <b>${pct(r.pair.deliveredPct, 0)}</b>` : `delivered <b>${fmt(r.pair.delivered)}</b> / ${fmt(r.pair.booked)} · combined pacing <b>${r.pair.pacing == null ? "—" : pct(r.pair.pacing, 0)}</b> · projected <b>${pct(r.pair.projected, 0)}</b>`}</div>` : ""}
       ${sinceBlock(r)}
       ${insightsBlock(r)}
@@ -1391,11 +1422,12 @@ function buildPrompt() {
       market_benchmark: r.bench ? { market: r.bench.market, scope: `all ${r.bench.market} direct ${r.bench.format} campaigns, last ${BENCH_DAYS} days, impression-weighted`, ctr_pct: r.bench.ctr_pct, vtr_pct: r.bench.vtr_pct ?? undefined, viewability_pct: r.bench.viewability_pct ?? undefined } : undefined,
       daily: (mode === "end" ? d : d.slice(-10)).map(x => ({ dt: x.dt, units: x.units, goal: x.goal, ctr: x.ctr && +x.ctr.toFixed(2), vtr: x.vtr && +x.vtr.toFixed(1), vw: x.vw && +x.vw.toFixed(1) })),
       jira_brief: r.jira?.brief?.slice(0, 800),
-      previous_update: prevSnapshot(r.id) || undefined,
       flight_insights: mode === "end" ? flightInsights(r) || undefined : undefined,
       targeting_insights: mode === "end" && r.targeting ? tgtView(r, 10) : undefined,
       strategy_kpi_metric: r.strategies?.length ? (() => { const k = String(r.last.first_kpi || r.jira?.kpi1 || "").toLowerCase();
         return k.includes("ctr") ? "CTR" : /complet|vtr|vcr/.test(k) ? "VTR" : k.includes("viewab") ? "viewability" : r.strategies.some(x => x.vcr_pct != null) ? "VTR" : "CTR"; })() : undefined,
+      pmp_deals: r.deals ? { deals_total: r.deals.length, deals_delivering: r.deals.filter(d => d.delivering).length,
+        deals: r.deals.map(d => ({ deal: d.label, share_of_impressions_pct: d.share_pct, impressions: d.imps, delivering_last_3_days: d.delivering })) } : undefined,
       buying_engine_strategies: r.strategies?.length ? r.strategies.slice(0, 10).map(s => ({ strategy: s.name, share_pct: s.share_pct, ctr_pct: s.ctr_pct, viewability_pct: s.viewability_pct, vtr_pct: s.vcr_pct })) : undefined,
       performance_internal_report: r.perf ? {
         price_type: r.perf.price_type, price: r.perf.price, kpi: r.perf.kpi_name, kpi_target: r.perf.kpi_target, budget_eur: r.perf.budget,
@@ -1450,13 +1482,13 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
   NEVER recommend changing or adding creatives. No other generic advice.`}
 - STRATEGIES (mandatory): if "buying_engine_strategies" is present (campaign served on Buying Engine), ALWAYS give the strategy data in the campaign's section, whatever the type, tone or preferences — the preferences about leaving out metrics do not apply to it. Write a line "**Strategies:**" followed by one "- " bullet per strategy, biggest first: "- **<strategy name>**: <share_pct>% of impressions · <KPI metric> <value>" where the KPI metric is "strategy_kpi_metric" (fall back to CTR for display, VTR for video). Then one short sentence saying which strategy carries the volume and which performs best on the KPI. Use the strategy names exactly as given.${mode === "end" ? ' In the end report, also add a 4th bullet "- **Strategies:** …" in Where it performed.' : ""}
 - BENCHMARK: if "market_benchmark" is present, compare the campaign's main KPI to it in ONE short clause where it adds meaning (e.g. "VTR is **81.7%**, above the 72% we usually see on BNL video"). Say "what we usually see on <format> in <market>" (market = "market" field: BNL or France), never "benchmark data". Only for the KPI that matters; skip it when the gap is tiny (under ~5% relative) or when the campaign has no such metric.
-- If "previous_update" is present, mention how key figures moved since that update (e.g. "CTR up from 0.58% to **0.62%** since last week"), briefly.
 - PERFORMANCE campaigns ("performance_internal_report" present): use those figures as the main source — impressions, clicks, client spend vs budget (spent %), CPC/CPM, and the KPI (visits or qualified visits) with CPV when there are visits. "pacing_index" is spend pacing vs plan (negative = behind). Never mention media cost or margin.
 ${mode === "end" ? `- Include a section **Where it performed** written as exactly 3 short bullets — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
+- PMP DEALS: when "pmp_deals" is present (the campaign runs on several deals), add one short line in the campaign's section: how many deals are delivering out of the total, the share of impressions of each delivering deal (biggest first, names as given), and name any deal that isn't delivering (e.g. "**2 of 3 deals delivering:** Contexts **72%**, Audience **28%** · Retargeting isn't delivering"). When "pmp_deals" is absent (single deal), never mention deals.
 - BELGIUM FR / NL: lines with "belgium_fr_nl_shared_budget" are the French and Dutch versions of the same Belgian campaign. Their budget is fluid: we shift volume between FR and NL. Judge delivery and pacing on the COMBINED figures. If the pair is on track, never call one language line under-pacing or at risk; at most say in passing which side carries more volume. Only flag delivery if the combined pacing or projection is behind. KPIs (CTR, VTR…) are still read per line. When both lines are in the data you may cover them in one section headed with both CRM IDs.
 - BUDGET AT RISK: mention it ONLY when "budget_at_risk_eur" is present. When it's absent there is no budget at risk — don't write "€0 at risk" or "no budget at risk" either. A direct or performance campaign projected at 98% or more will deliver in full (say so: "on track to deliver in full"); a PMP projected at 90% or more is the usual PMP finish, not a risk.
-- NO DAY-BY-DAY STORY: never narrate delivery day by day — no first-day volume vs goal, no "from <date> the line was on or above goal", no daily highs and lows. Speak in cumulative figures (delivered to date or final vs booking, pacing, projection). Same for KPIs: give the cumulative value vs target, never a trend over time ("CTR trend", "went from X on <date> to Y", peaks, weekly lows). The daily data and "flight_insights" are only there to back the recommendations.
+- NO DAY-BY-DAY STORY: never narrate delivery day by day — no first-day volume vs goal, no "from <date> the line was on or above goal", no daily highs and lows. Speak in cumulative figures (delivered to date or final vs booking, pacing, projection). Same for KPIs: give the cumulative value vs target, never a trend over time ("CTR trend", "went from X on <date> to Y", peaks, weekly lows) and never a comparison with a previous update ("up from X since last week"). The daily data and "flight_insights" are only there to back the recommendations.
 - ENDED CAMPAIGNS: a finished direct or performance campaign below 100% of its booking is NOT on track — never call it "on track" or "fully delivered". Say it under-delivered and by how much (e.g. "**99.4%** delivered, 17 000 impressions short"). Only 100% is full delivery. For an ended PMP, 90–95% is the usual finish: say so, but don't call it "on track" either.
 - Delivery rules: DIRECT and PERFORMANCE campaigns never deliver or spend more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
 - Never recommend changing or adding creatives.
@@ -1628,7 +1660,7 @@ ${state.feedback}`;
     state.feedback = String(out.revised).trim();
     closeBubble(); renderFeedbackCard();
     $("#fbView").querySelectorAll("p,li").forEach(e => { if (!before.has(e.textContent)) { e.classList.add("chg"); setTimeout(() => e.classList.remove("chg"), 4000); } });
-    if (remember && out.rule) { addRules([out.rule]); note("Rule saved: " + out.rule, "ok"); }
+    if (remember && out.rule) addRules([out.rule]);
     else if (remember) note("Fixed — this comment looked campaign-specific, so no rule was saved.", "info");
     saveHistory();
   } catch (e) {
@@ -1685,19 +1717,25 @@ function renderRules() {
     d.append(c, s, b); box.appendChild(d);
   });
 }
-async function saveRules() {
+async function saveRules(okMsg) {
   renderRules();
-  if (!rulesDoc) { note("Rules can't be saved in this view.", "err"); return; }
-  try { await rulesDoc.set({ rules: state.rules, ts: Date.now() }); }
-  catch (e) { console.warn("rules save", e); note(`Could not save the rule (${e?.code || "error"}${e?.message ? ": " + e.message : ""}). Reload the page and try again.`, "err"); }
+  if (!rulesDoc) { note(`Rules can't be saved in this view. Open the artifact on claude.ai, signed in as its owner.`, "err"); return; }
+  // a save that never answers is reported too, so a click never looks like it did nothing
+  const slow = setTimeout(() => note("Still saving the rule… the database isn't answering. Reload the page if it doesn't show up.", "err"), 10000);
+  try { await rulesDoc.set({ rules: state.rules, ts: Date.now() }); clearTimeout(slow); if (okMsg) note(okMsg, "ok"); }
+  catch (e) { clearTimeout(slow); console.warn("rules save", e); note(`Could not save the rule (${e?.code || "error"}${e?.message ? ": " + e.message : ""}). Reload the page and try again.`, "err"); }
 }
 function addRules(list) {
   const dup = list.filter(t => state.rules.some(r => r.text.toLowerCase() === String(t).trim().toLowerCase()));
   if (dup.length === list.length) { note("This rule is already in your preferences.", "info"); return; }
   list.forEach(t => { t = String(t).trim(); if (t && !state.rules.some(r => r.text.toLowerCase() === t.toLowerCase())) state.rules.push({ text: t, on: true, ts: Date.now() }); });
-  saveRules();
+  saveRules(list.length === 1 ? "Rule added to your preferences." : "Rules added to your preferences.");
 }
-$("#addRule").onclick = () => { const v = $("#newRule").value.trim(); if (v) { addRules([v]); $("#newRule").value = ""; } };
+$("#addRule").onclick = () => {
+  const v = $("#newRule").value.trim();
+  if (!v) { note("Type the rule in the field first.", "info"); $("#newRule").focus(); return; }
+  try { addRules([v]); $("#newRule").value = ""; } catch (e) { console.warn(e); note("Could not add the rule: " + (e?.message || e), "err"); }
+};
 $("#newRule").addEventListener("keydown", e => { if (e.key === "Enter") $("#addRule").click(); });
 async function saveExample() {
   if (!exCol || !state.feedback) return;
@@ -1995,6 +2033,7 @@ async function run(opts = {}) {
         ...tgt.map(async x => { try { x.targeting = await fetchTargeting(x);
           if (x.targeting) { x.tgtMetrics = x.targeting.isVideo ? ["viewability", "vcr"] : ["ctr", "viewability"]; x.tgtHidden = new Set(["(unclassified)", "unknown", "bot"]); } } catch (e) { warn(`Targeting insights ${x.id}: ${e.message}`); } }),
         ...se.map(async x => { try { x.strategies = await fetchStrategies(x); } catch (e) { console.warn(e); } }),
+        ...se.filter(x => x.type === "PMP").map(async x => { try { x.deals = await fetchDeals(x); } catch (e) { console.warn("deals", e); } }),
         fetchBench().then(B => se.forEach(x => { const mk = marketOf(x.last.country_sold), b = B[mk]?.[x.last.product]; if (b) x.bench = { format: x.last.product, market: mk, ...b }; })).catch(e => console.warn("benchmark", e))
       ]);
     }
