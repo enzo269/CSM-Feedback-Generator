@@ -137,6 +137,7 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-12-07**
+- Client report files are called "the client's report" in the feedback (it's read by the CSM), never "your report".
 - Lines with no daily goal in BigQuery (PMP floor deals): pacing is estimated on a straight line over the flight, so a line projected at 62% is TO WATCH instead of falling through to ON TRACK.
 - PMP just under its daily goal with pacing and projection at 90%+ is no longer UNDER PACING: the card says "usual PMP fee gap" and the feedback explains it's the fees.
 - Belgium FR / NL pairing now applies to PMP lines only (direct FR and NL lines have separate budgets and are judged on their own).

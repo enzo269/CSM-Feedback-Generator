@@ -1560,7 +1560,7 @@ ${(() => {
 })()}
 CAMPAIGN DATA (JSON)
 ${JSON.stringify(data, null, 1)}
-${tables || imgs ? "\nCLIENT REPORT — the files below are the CLIENT'S OWN reporting (their ad server or third-party measurement: CM360, DV360, IAS, brand lift…), not Seedtag data. Call it \"your report\" / \"the client report\" (never \"extra file\" or the file name). When its figures differ from ours (BigQuery), quote theirs as theirs and don't merge the two; a small gap between ad servers is normal and not worth commenting on.\n" : ""}${tables ? "\nCLIENT REPORT FILES\n" + tables : ""}
+${tables || imgs ? "\nCLIENT REPORT — the files below are the CLIENT'S OWN reporting (their ad server or third-party measurement: CM360, DV360, IAS, brand lift…), not Seedtag data. The feedback is read by the CSM, not the client: call it \"the client's report\" (or name the tool: \"the client's CM360 report\"), NEVER \"your report\", \"extra file\" or the file name. When its figures differ from ours (BigQuery), quote theirs as theirs and don't merge the two; a small gap between ad servers is normal and not worth commenting on.\n" : ""}${tables ? "\nCLIENT REPORT FILES\n" + tables : ""}
 ${imgs ? "\nCLIENT REPORT IMAGES (read them)\n" + imgs : ""}
 ${$("#ctx").value.trim() ? "\nFREE CONTEXT FROM OPS\n" + $("#ctx").value.trim() : ""}`;
 }
