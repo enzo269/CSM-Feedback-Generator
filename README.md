@@ -137,6 +137,7 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-12-07**
+- Performance lines with a monthly goal period: BigQuery gives the current month's dates, booking and pacing (a 19/11 → 04/12 line showed 01/12 → 31/12 with December's share only). The flight is now rebuilt: end = last day + days left, start = first delivered day, booked = booked revenue / unit price, pacing on a straight line.
 - Catching up: a line below its daily goal for days but whose current pace (last 3 days) covers the units per day needed to finish is TO WATCH, not UNDER PACING; the feedback says "catching up (≈X/day vs Y/day needed)" instead of "behind".
 - CTV is also detected from the line name (BigQuery often books CTV as "Standard Video"): no CTR on CTV, not even as a booked KPI.
 - Client report files are called "the client's report" in the feedback (it's read by the CSM), never "your report".

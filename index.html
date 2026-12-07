@@ -982,13 +982,32 @@ async function fetchPerfCube(ids) {
     if (rows && !Array.isArray(rows)) rows = rows.rows || rows.data || [];
     return rows || [];
   }));
-  return res.flat().map(r0 => {
+  const out = res.flat().map(r0 => {
     const r = {}; for (const k in r0) r[k.replace("performance_product_line_delivery_tz__", "")] = r0[k];
     const spend = /dynamic/i.test(r.price_type || "") || /^max|^d/i.test(r.payment_method || "");
     return { ...r, deal_type: "Performance", spend,
       ...(spend ? { salesforce_configured_units: r.booked_revenue, units_accumulated: r.gross_revenue_eur_accumulated, units_goal: r.revenue_goal,
         units_pacing_ratio: r.revenue_pacing_ratio, units_delivered: r.gross_revenue_eur } : {}) };
   });
+  // Monthly goal period: start_dt / end_dt, booked units, daily goal and pacing are the CURRENT MONTH's, not the flight's
+  // (e.g. a 19/11 → 04/12 line shows 01/12 → 31/12 and only December's share of the booking). Rebuild them for the whole flight:
+  // end = last day with data + days_left, start = first day with delivery, booked = booked revenue / unit price, pacing on a straight line.
+  const byId = {};
+  out.forEach(r => (byId[r.salesforce_crm_id] ||= []).push(r));
+  Object.values(byId).forEach(rs => {
+    rs.sort((a, b) => day(a.dt_day) < day(b.dt_day) ? -1 : 1);
+    const last = rs.at(-1);
+    if (!/month/i.test(last.goal_period || "")) return;
+    const addDays = (d, n) => { const x = new Date(day(d) + "T00:00:00Z"); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+    const end = last.days_left != null ? addDays(last.dt_day, Math.max(0, last.days_left)) : day(last.end_dt);
+    const start = day((rs.find(r => (r.units_delivered || 0) > 0) || rs[0]).dt_day);
+    const price = +last.payment_value, perUnit = /cpm/i.test(last.payment_method || "") ? price / 1000 : price;
+    const booked = last.spend ? last.booked_revenue : (last.booked_revenue > 0 && perUnit > 0 ? Math.round(last.booked_revenue / perUnit) : null);
+    const flightDays = Math.round((new Date(end) - new Date(start)) / 864e5) + 1;
+    rs.forEach(r => Object.assign(r, { start_dt: start, end_dt: end, monthly_goal_rebuilt: true, units_pacing_ratio: null,
+      ...(booked ? { salesforce_configured_units: booked, units_goal: flightDays > 0 ? booked / flightDays : null } : { units_goal: null }) }));
+  });
+  return out;
 }
 
 /* ---------- analysis ---------- */
