@@ -137,6 +137,21 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-12-07**
+- Full logic review. Fixed:
+  - Fixed-price performance (CPM / CPC): the internal report's dCPX tab (dynamic prices only) is no longer used — budget = delivered impressions or clicks × price, from BigQuery.
+  - Monthly goal period: flight end from days_left_fluid (days_left stops at the month end).
+  - A line projected short of the booking is never ON TRACK (it was when pacing to date was still ≥ 95%).
+  - "Catching up" only for a line that is actually behind (pacing < 95%).
+  - Start date passed with no delivery: NOT DELIVERING (was NOT STARTED, with the whole booking "at risk"); no projection before the first delivery.
+  - Ended with the last days not loaded: "delivered so far", no under-delivered verdict or shortfall; data-freshness rule now applies to end reports too.
+  - Ended at 99.95%+: 100% everywhere, no shortfall. Ended lines no longer list daily-goal / pacing reasons.
+  - CTV: no CTR in strategies, daily data or focus averages, no comparison with the standard-video benchmark.
+  - Belgium FR/NL PMP: a line on track on its own is TO WATCH when the shared budget is projected under 90%; combined projection no longer capped at 100%.
+  - Jira KPI targets written as fractions ("0.7" for 70% VTR) are scaled; second KPI gets its real unit; no duplicate KPI row (first KPI "CTR" + auto "CTR").
+  - Focus-period averages are impression-weighted and labelled as such (KPIs are whole-flight).
+  - Client report numbers: "0,125" is 0.125, not 125. A file added with a single CRM in the run applies to it; with several, Claude uses it only for the matching campaign.
+  - Internal report dates (dd/mm/yyyy) are converted before comparison; unicode minus in the pacing index kept; the sheet's KPI column is named after the KPI (not always "Visits").
+  - Ended PMP: deal split only, no "N of N delivering".
 - Performance lines with a monthly goal period: BigQuery gives the current month's dates, booking and pacing (a 19/11 → 04/12 line showed 01/12 → 31/12 with December's share only). The flight is now rebuilt: end = last day + days left, start = first delivered day, booked = booked revenue / unit price, pacing on a straight line.
 - Catching up: a line below its daily goal for days but whose current pace (last 3 days) covers the units per day needed to finish is TO WATCH, not UNDER PACING; the feedback says "catching up (≈X/day vs Y/day needed)" instead of "behind".
 - CTV is also detected from the line name (BigQuery often books CTV as "Standard Video"): no CTR on CTV, not even as a booked KPI.
