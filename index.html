@@ -967,6 +967,29 @@ async function fetchPmp(ids) {
       clicks: r.adserver_clicks, ctr: r.adserver_ctr, vtr: r.adserver_vtr, vw: r.adserver_vw, units_delivered: r.impressions };
   });
 }
+// PERFORMANCE product lines (CPC / CPM / maxCPM) from the cube: used when there's no direct or PMP line — with or without an internal report.
+// Fixed price: pacing on units (clicks for CPC, impressions for CPM). Dynamic price (maxCPM, dCPC…): pacing on the client spend (€), like the internal report.
+async function fetchPerfCube(ids) {
+  const Q = "performance_product_line_delivery_tz.";
+  const dims = ["salesforce_crm_id","product_line_name","am","adops","advertiser","agency","product","payment_method","price_type","payment_value","booked_revenue","currency","first_kpi","first_kpi_value","second_kpi","second_kpi_value","start_dt","end_dt","days_left","goal_period","salesforce_configured_units","units_accumulated","units_goal","units_pacing_ratio","revenue_goal","revenue_pacing_ratio","gross_revenue_eur_accumulated","impressions_accumulated","clicks_accumulated","ctr_accumulated","vw_accumulated","cpc_accumulated","cpm_accumulated","budget_at_risk","budget_at_risk_eur","operational_status","country_sold"].map(d => Q + d);
+  const q = {
+    dimensions: dims, measures: ["impressions","clicks","units_delivered","gross_revenue_eur","ctr","vw"].map(m => Q + m),
+    timeDimensions: [{ dimension: Q + "dt", granularity: "day", dateRange: [isoDaysAgo(HISTORY_DAYS), isoDaysAgo(1)] }],
+    order: [[Q + "dt", "asc"]], limit: 5000
+  };
+  const res = await Promise.all(batches(ids).map(async b => {
+    let rows = await call(CUBE_SRV, "run_query", { query: { ...q, filters: [{ member: Q + "salesforce_crm_id", operator: "equals", values: b }] } });
+    if (rows && !Array.isArray(rows)) rows = rows.rows || rows.data || [];
+    return rows || [];
+  }));
+  return res.flat().map(r0 => {
+    const r = {}; for (const k in r0) r[k.replace("performance_product_line_delivery_tz__", "")] = r0[k];
+    const spend = /dynamic/i.test(r.price_type || "") || /^max|^d/i.test(r.payment_method || "");
+    return { ...r, deal_type: "Performance", spend,
+      ...(spend ? { salesforce_configured_units: r.booked_revenue, units_accumulated: r.gross_revenue_eur_accumulated, units_goal: r.revenue_goal,
+        units_pacing_ratio: r.revenue_pacing_ratio, units_delivered: r.gross_revenue_eur } : {}) };
+  });
+}
 
 /* ---------- analysis ---------- */
 function kpiActual(name, last) {
@@ -1013,7 +1036,7 @@ function analysePerf(id, P, jira, streakN) {
   else { status = "ON TRACK"; cls = "s-ok"; }
   const last = { product_line_name: (jira?.summary || P.file || "").split("|").pop().trim(), am: jira?.csm, start_dt: P.start, end_dt: P.end, days_left: daysLeft,
     units_accumulated: T.spent, booked_revenue: P.budget, currency: "EUR", payment_value: P.price, advertiser: (P.file || "").split("__")[1] || "" };
-  return { perf: P, avg3, bar, barEur: bar, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm: P.price_type || "dCPC", unitLabel: "€ spend",
+  return { perf: P, avg3, bar, barEur: bar, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm: P.price_type || "dCPC", unitLabel: "€ spend", spend: true,
     expectedToDate: pacing ? T.spent / (pacing / 100) : null, type: "Performance", ended, deliveredPct, projected: projRaw == null ? null : Math.min(projRaw, 100), projRaw,
     name: last.product_line_name, csm: jira?.csm || "" };
 }
@@ -1049,8 +1072,10 @@ function analyse(id, rows, jira, streakN) {
   const k1Name = last.first_kpi || jira?.kpi1;
   if (k1Name) {
     const a = kpiActual(k1Name, last);
-    const target = last.first_kpi_value != null ? last.first_kpi_value * 100 : parsePct(jira?.kpi1v);
-    kpis.push({ label: "First KPI · " + k1Name.replace(/ percentage| number| currency/i, ""), target, actual: a?.val ?? null, unit: "%", src: "BigQuery" });
+    // "… currency" KPIs (cost per visit, CPL…) are € values, "… number" plain counts: only "… percentage" ones are ratios to turn into %
+    const kind = /currency/i.test(k1Name) ? "€" : /number/i.test(k1Name) ? "#" : "%";
+    const target = last.first_kpi_value != null ? (kind === "%" ? last.first_kpi_value * 100 : last.first_kpi_value) : parsePct(jira?.kpi1v);
+    kpis.push({ label: "First KPI · " + k1Name.replace(/ percentage| number| currency/i, ""), target: target || null, actual: a?.val ?? null, unit: kind, lowerBetter: kind === "€" && /cost|cp[a-z]/i.test(k1Name) || undefined, src: "BigQuery" });
   }
   if (jira?.kpi2) {
     const a = kpiActual(jira.kpi2, last);
@@ -1062,7 +1087,7 @@ function analyse(id, rows, jira, streakN) {
     if (l === "CTR" && isCTV) return; // nobody clicks on a TV: CTR means nothing on CTV
     if (last[k] != null && !kpis.some(x => x.label.toLowerCase().includes(l.toLowerCase().split(" ")[0].slice(0,4)))) kpis.push({ label: l, target: null, actual: last[k], unit: "%", src: "BigQuery" });
   });
-  const kpiMiss = kpis.filter(k => k.target != null && k.actual != null && k.actual < k.target);
+  const kpiMiss = kpis.filter(k => k.target != null && k.actual != null && (k.lowerBetter ? k.actual > k.target : k.actual < k.target));
   const pacing = last.units_pacing_ratio;
   let status, cls; const why = [];
   if (streak >= streakN) why.push(`below daily goal ${streak} days in a row`);
@@ -1083,7 +1108,7 @@ function analyse(id, rows, jira, streakN) {
   if (staleDays) why.push(`BigQuery data only up to ${dmy(dataDate)}`);
   return {
     dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
-    projected: projRaw == null ? null : (type === "Direct" ? Math.min(projRaw, 100) : projRaw), projRaw,
+    projected: projRaw == null ? null : (type !== "PMP" ? Math.min(projRaw, 100) : projRaw), projRaw, spend: !!last.spend,
     name: String(last.product_line_name || "").replace(/\t/g, " · "),
     csm: last.am || jira?.csm || ""
   };
@@ -1142,7 +1167,7 @@ function tgtMarkdown(r) {
 function insightsBlock(r) {
   const I = flightInsights(r); const tac = r.perf?.tactics || [];
   const open = feedbackMode() === "end" ? "open" : "";
-  const wk = I ? `<table style="margin-top:8px"><tr><th>Week of</th><th>Days</th><th>${r.type === "Performance" ? "Spend €" : "Units"}</th><th>CTR</th><th>Viewab.</th><th>VTR</th></tr>${I.weeks.map(w => `<tr><td>${dmy(w.week_of)}</td><td>${w.days}</td><td>${fmt(w.units)}</td><td>${pct(w.ctr_pct, 2)}</td><td>${pct(w.viewability_pct, 1)}</td><td>${pct(w.vtr_pct, 1)}</td></tr>`).join("")}</table>
+  const wk = I ? `<table style="margin-top:8px"><tr><th>Week of</th><th>Days</th><th>${r.spend ? "Spend €" : "Units"}</th><th>CTR</th><th>Viewab.</th><th>VTR</th></tr>${I.weeks.map(w => `<tr><td>${dmy(w.week_of)}</td><td>${w.days}</td><td>${fmt(w.units)}</td><td>${pct(w.ctr_pct, 2)}</td><td>${pct(w.viewability_pct, 1)}</td><td>${pct(w.vtr_pct, 1)}</td></tr>`).join("")}</table>
     <div class="src">Best day: <b>${dmy(I.best_day?.dt)}</b> (${fmt(I.best_day?.units)}) · Weakest: <b>${dmy(I.worst_day?.dt)}</b> (${fmt(I.worst_day?.units)}) · By weekday: ${I.weekday.map(d => `${d.day} ${fmt(d.avg_units)}`).join(" · ")}</div>` : "";
   const tt = tac.length ? `<table style="margin-top:8px"><tr>${Object.keys(tac[0]).map(k => `<th>${esc(k)}</th>`).join("")}</tr>${tac.map(t => `<tr>${Object.values(t).map(v => `<td>${esc(v)}</td>`).join("")}</tr>`).join("")}</table>` : "";
   const T = r.targeting;
@@ -1262,11 +1287,11 @@ function renderResults() {
     }).join("");
     const fileK = state.files.filter(f => (f.target === "all" || f.target === r.id) && f.sheets?.length).flatMap(f => { const c = computeFile(f); return c ? c.kpis.map(k => ({ ...k, file: f.name })) : []; })
       .map(k => `<tr><td title="${esc(k.how)} · from ${esc(k.file)}">${esc(k.label)} <span class="muted">· client report</span></td><td>—</td><td>${fmtU(k.value, k.unit)}</td><td>—</td></tr>`).join("");
-    const del = `<tr><td>${r.type === "Performance" ? "Spend to date (€)" : "Delivery to date (" + esc(r.pm) + ")"}</td><td>${fmt(r.expectedToDate)}</td><td>${fmt(L.units_accumulated)}</td><td class="${r.pacing == null ? "" : r.pacing >= 98 ? "d-ok" : "d-ko"}">${r.pacing == null ? "—" : pct(r.pacing, 0)}</td></tr>`;
+    const del = `<tr><td>${r.spend ? "Spend to date (€)" : "Delivery to date (" + esc(r.pm) + ")"}</td><td>${fmt(r.expectedToDate)}</td><td>${fmt(L.units_accumulated)}</td><td class="${r.pacing == null ? "" : r.pacing >= 98 ? "d-ok" : "d-ko"}">${r.pacing == null ? "—" : pct(r.pacing, 0)}</td></tr>`;
     const proj = r.projected;
     main.insertAdjacentHTML("beforeend", `<div class="card">
       <div class="crm-head"><div><h3>${esc(r.id)} · ${esc(r.name)}</h3>
-        <p>${r.jira ? `<a href="${esc(r.jira.url)}" target="_blank">${esc(r.jira.key)}</a> · ` : ""}CSM ${esc(r.csm || "—")} · ${dmy(L.start_dt)} → ${dmy(L.end_dt)} (${L.days_left ?? "—"} days left) · ${fmt(L.salesforce_configured_units)} units · ${esc(r.pm)} ${L.payment_value ?? ""} ${esc(L.currency || "")} · ${fmt(L.booked_revenue)} ${esc(L.currency || "")}</p></div>
+        <p>${r.jira ? `<a href="${esc(r.jira.url)}" target="_blank">${esc(r.jira.key)}</a> · ` : ""}CSM ${esc(r.csm || "—")} · ${dmy(L.start_dt)} → ${dmy(L.end_dt)} (${L.days_left ?? "—"} days left) · ${r.spend ? "€" + fmt(L.salesforce_configured_units) + " budget" : fmt(L.salesforce_configured_units) + " " + (r.type === "Performance" && /CPC/i.test(r.pm) ? "clicks" : "units")} · ${esc(r.pm)} ${L.payment_value ?? ""} ${esc(L.currency || "")} · ${fmt(L.booked_revenue)} ${esc(L.currency || "")}</p></div>
         <div style="text-align:right"><span class="pill ${r.cls}">${esc(r.status)}</span>${r.why.length && !r.ended ? `<div class="muted" style="margin-top:6px;font-size:11px">${r.why.map(esc).join("<br>")}</div>` : ""}</div></div>
       ${r.staleDays ? `<div class="stale"><b>Data only up to ${dmy(r.dataDate)}</b> — BigQuery hasn't loaded ${r.staleDays === 1 ? dmy(r.expDate) : `the last ${r.staleDays} days (to ${dmy(r.expDate)})`} yet. Delivery, pacing and KPIs below are ${r.staleDays} day${r.staleDays > 1 ? "s" : ""} behind: check before sending, or regenerate later.</div>` : ""}
       <table><tr><th>KPI</th><th>Target</th><th>Actual</th><th>Gap</th></tr>${del}${rowsK}${fileK}</table>
@@ -1423,6 +1448,7 @@ function buildPrompt() {
       daily_data_note: r.truncated ? `daily data only covers the last ${HISTORY_DAYS} days of the flight; cumulative totals cover the whole flight` : undefined,
       belgium_fr_nl_shared_budget: r.pair ? { language_of_this_line: r.pair.langs[r.id], paired_crm_ids: r.pair.ids.filter(i => i !== r.id), combined_booked_units: r.pair.booked, combined_delivered_units: r.pair.delivered,
         combined_pacing_pct: r.pair.pacing == null ? undefined : +r.pair.pacing.toFixed(1), combined_projected_delivery_pct: r.pair.ended ? undefined : r.pair.projected && +r.pair.projected.toFixed(1), combined_final_delivered_pct: r.pair.ended ? r.pair.deliveredPct && +r.pair.deliveredPct.toFixed(1) : undefined } : undefined,
+      delivery_measured_in: r.spend ? "client spend in € (booked = budget)" : r.type === "Performance" ? (/CPC/i.test(r.pm) ? "clicks" : "impressions") : undefined,
       booked_units: L.salesforce_configured_units, delivered_units_to_date: L.units_accumulated,
       pacing_pct_to_date: r.pacing, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
       budget_at_risk_eur: r.ended || r.barEur == null ? undefined : Math.round(r.barEur), // booked revenue not delivered if the last-3-days average pace continues
@@ -1496,6 +1522,7 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
 - STRATEGIES (mandatory): if "buying_engine_strategies" is present (campaign served on Buying Engine), ALWAYS give the strategy data in the campaign's section, whatever the type, tone or preferences — the preferences about leaving out metrics do not apply to it. Write a line "**Strategies:**" followed by one "- " bullet per strategy, biggest first: "- **<strategy name>**: <share_pct>% of impressions · <KPI metric> <value>" where the KPI metric is "strategy_kpi_metric" (fall back to CTR for display, VTR for video). Then one short sentence saying which strategy carries the volume and which performs best on the KPI. When "strategies_even_split" is true, the volume is split evenly by design: instead of the bullets write ONE line "**Strategies** (even split): <name> <KPI> <value> · <name> <KPI> <value> · …", best first, and don't comment on the volume. Use the strategy names exactly as given. When "buying_engine_strategies" is absent (no strategy or a single one), say nothing about strategies.${mode === "end" ? ' In the end report, also add a 4th bullet "- **Strategies:** …" in Where it performed.' : ""}
 - BENCHMARK: "market_benchmark" is given for the campaign's main KPI only ("metric"). Compare that KPI to it ONCE, in one short clause, where it adds meaning (e.g. "VTR is **81.7%**, above the 72% we usually see on BNL video"). Say "what we usually see on <format> in <market>", never "benchmark data". Never compare any other metric to what we usually see. Skip it when the gap is tiny (under ~5% relative).
 - PERFORMANCE campaigns ("performance_internal_report" present): use those figures as the main source — impressions, clicks, client spend vs budget (spent %), CPC/CPM, and the KPI (visits or qualified visits) with CPV when there are visits. "pacing_index" is spend pacing vs plan (negative = behind). Never mention media cost or margin.
+- PERFORMANCE campaigns WITHOUT internal report (deal_type "Performance", no "performance_internal_report"): the BigQuery figures are complete — use them. "delivery_measured_in" says what booked / delivered / pacing count: clicks for fixed CPC, impressions for fixed CPM, client spend in € for a dynamic price (maxCPM, dCPC). Write delivery in that unit ("**12 400** of 20 000 clicks", "**€441** of €1 500 spent"). Visits, leads and cost per visit aren't in BigQuery: leave a cost-per-visit or lead KPI out (it has no actual), never say it's missing.
 ${mode === "end" ? `- Only when "targeting_insights" is present, include a section **Where it performed** written as up to 3 short bullets (drop a bullet whose list is empty) — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
 - STATUS CONSISTENCY: the status in each header is "status_computed" in plain words. Nothing in the section may contradict it: if the header says "to watch", say what is to watch (the KPI below target, the pace) and never conclude that the campaign is "on track"; if it says "on track", don't call it behind or at risk (a campaign behind to date but projected to deliver in full is on track: say it's catching up).
@@ -2021,6 +2048,8 @@ async function run(opts = {}) {
     ]);
     const missing = ids.filter(id => !rows.some(r => String(r.salesforce_crm_id) === id));
     if (missing.length) { try { rows.push(...await fetchPmp(missing)); } catch (e) { cubeDown = true; warn("BigQuery (PMP): " + e.message); } }
+    const missing2 = ids.filter(id => !rows.some(r => String(r.salesforce_crm_id) === id));
+    if (missing2.length) { try { rows.push(...await fetchPerfCube(missing2)); } catch (e) { cubeDown = true; warn("BigQuery (performance): " + e.message); } }
     const pt = jira._pt || {}, perf = {};
     if (Object.keys(pt).length) {
       btn.innerHTML = `<span class="spin"></span>Reading internal reports…`;

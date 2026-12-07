@@ -136,6 +136,10 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - Buying Engine strategies are always given in the feedback (one bullet per strategy with share and KPI metric).
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
+**2026-12-07**
+- Performance campaigns without an internal report: figures now come from BigQuery (`performance_product_line_delivery_tz`) when the CRM ID is neither a direct nor a PMP line. Fixed CPC / CPM pace on clicks / impressions; dynamic prices (maxCPM, dCPC) pace on client spend in €. Budget at risk, projection, CTR and viewability as for direct. When an internal report exists it's still attached on top. Cost-per-visit / lead KPIs show their target (in €) but no actual, since visits aren't in BigQuery.
+- "… currency" and "… number" KPI targets are no longer multiplied by 100 (a €2 cost per visit showed as 200%).
+
 **2026-12-02**
 - PMP lines running on several deals: the card and the feedback show how many deals are delivering, each deal's share of impressions, and which deal isn't delivering (no impressions in the last 3 days with data; for an ended flight, none at all). Source: `pmp_deal_delivery_tz`. A single deal is never mentioned.
 - No comparison with the previous update in the feedback any more (the "Since last update" line stays on the card, for you only).
