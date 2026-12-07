@@ -1088,7 +1088,13 @@ function analyse(id, rows, jira, streakN) {
     if (last[k] != null && !kpis.some(x => x.label.toLowerCase().includes(l.toLowerCase().split(" ")[0].slice(0,4)))) kpis.push({ label: l, target: null, actual: last[k], unit: "%", src: "BigQuery" });
   });
   const kpiMiss = kpis.filter(k => k.target != null && k.actual != null && (k.lowerBetter ? k.actual > k.target : k.actual < k.target));
-  const pacing = last.units_pacing_ratio;
+  // no daily goal in BigQuery (e.g. PMP floor deals): estimate pacing on a straight line, booked × elapsed days / flight days
+  let pacing = last.units_pacing_ratio, pacingEstimated = false;
+  if (pacing == null && last.salesforce_configured_units > 0 && last.units_accumulated != null && day(last.start_dt) && day(last.end_dt) && daily.length) {
+    const d0 = new Date(day(last.start_dt)), d1 = new Date(day(last.end_dt)), dn = new Date(daily.at(-1).dt);
+    const total = (d1 - d0) / 864e5 + 1, elapsed = Math.min(total, (dn - d0) / 864e5 + 1);
+    if (total > 0 && elapsed > 0) { pacing = last.units_accumulated / (last.salesforce_configured_units * elapsed / total) * 100; pacingEstimated = true; }
+  }
   let status, cls; const why = [];
   // PMP running just under the daily goal at 90%+ pacing: that's the fees (PMP usually finishes at 90–95%), not under pacing
   const pmpFees = type === "PMP" && streak >= streakN && pacing != null && pacing >= FULL_PMP && (projRaw == null || projRaw >= FULL_PMP);
@@ -1109,7 +1115,7 @@ function analyse(id, rows, jira, streakN) {
   const staleDays = dataDate && expDate > dataDate && (!day(last.start_dt) || day(last.start_dt) <= expDate) ? Math.round((new Date(expDate) - new Date(dataDate)) / 864e5) : 0;
   if (staleDays) why.push(`BigQuery data only up to ${dmy(dataDate)}`);
   return {
-    pmpFees, dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
+    pmpFees, pacingEstimated, dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
     projected: projRaw == null ? null : (type !== "PMP" ? Math.min(projRaw, 100) : projRaw), projRaw, spend: !!last.spend,
     name: String(last.product_line_name || "").replace(/\t/g, " · "),
     csm: last.am || jira?.csm || ""
@@ -1453,7 +1459,7 @@ function buildPrompt() {
         combined_pacing_pct: r.pair.pacing == null ? undefined : +r.pair.pacing.toFixed(1), combined_projected_delivery_pct: r.pair.ended ? undefined : r.pair.projected && +r.pair.projected.toFixed(1), combined_final_delivered_pct: r.pair.ended ? r.pair.deliveredPct && +r.pair.deliveredPct.toFixed(1) : undefined } : undefined,
       delivery_measured_in: r.spend ? "client spend in € (booked = budget)" : r.type === "Performance" ? (/CPC/i.test(r.pm) ? "clicks" : "impressions") : undefined,
       booked_units: L.salesforce_configured_units, delivered_units_to_date: L.units_accumulated,
-      pacing_pct_to_date: r.pacing, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
+      pacing_pct_to_date: r.pacing == null ? null : +r.pacing.toFixed(1), pacing_note: r.pacingEstimated ? "no daily goal in BigQuery for this line (e.g. a floor deal): pacing is estimated on a straight line over the flight dates" : undefined, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
       budget_at_risk_eur: r.ended || r.barEur == null ? undefined : Math.round(r.barEur), // booked revenue not delivered if the last-3-days average pace continues
       avg_daily_units_last_3_days: Math.round(r.avg3), consecutive_days_below_daily_goal: r.streak,
       pmp_fee_gap: r.pmpFees || undefined,
