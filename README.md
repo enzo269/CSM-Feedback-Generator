@@ -137,6 +137,7 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-12-07**
+- Belgium FR / NL: back to one section per CRM ID (the prompt allowed merging both lines into one section); the combined pacing is a short clause in each line's delivery bullet.
 - Performance campaigns without an internal report: figures now come from BigQuery (`performance_product_line_delivery_tz`) when the CRM ID is neither a direct nor a PMP line. Fixed CPC / CPM pace on clicks / impressions; dynamic prices (maxCPM, dCPC) pace on client spend in €. Budget at risk, projection, CTR and viewability as for direct. When an internal report exists it's still attached on top. Cost-per-visit / lead KPIs show their target (in €) but no actual, since visits aren't in BigQuery.
 - "… currency" and "… number" KPI targets are no longer multiplied by 100 (a €2 cost per visit showed as 200%).
 
