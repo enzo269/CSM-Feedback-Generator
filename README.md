@@ -137,6 +137,7 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
 **2026-12-07**
+- PMP budget at risk is measured against the usual 90% finish (fees), not 100%: projected at 85% → 5% of the booking at risk, not 15%.
 - Full logic review. Fixed:
   - Fixed-price performance (CPM / CPC): the internal report's dCPX tab (dynamic prices only) is no longer used — budget = delivered impressions or clicks × price, from BigQuery.
   - Monthly goal period: flight end from days_left_fluid (days_left stops at the month end).
