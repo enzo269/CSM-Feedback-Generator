@@ -1069,7 +1069,10 @@ function analyse(id, rows, jira, streakN) {
   const deliveredPct = last.salesforce_configured_units ? last.units_accumulated / last.salesforce_configured_units * 100 : null;
   // KPIs
   const kpis = [];
-  const k1Name = last.first_kpi || jira?.kpi1;
+  // CTV is often booked as "Standard Video" in BigQuery: the line name is where "CTV" shows up. Nobody clicks on a TV: no CTR on CTV, even as a booked KPI
+  const isCTV = /\bctv\b|connected tv/i.test((last.product || "") + " " + (last.product_line_name || ""));
+  const ctrOnCTV = n => isCTV && /\bctr\b|click/i.test(n || "");
+  const k1Name = ctrOnCTV(last.first_kpi || jira?.kpi1) ? null : last.first_kpi || jira?.kpi1;
   if (k1Name) {
     const a = kpiActual(k1Name, last);
     // "… currency" KPIs (cost per visit, CPL…) are € values, "… number" plain counts: only "… percentage" ones are ratios to turn into %
@@ -1077,12 +1080,11 @@ function analyse(id, rows, jira, streakN) {
     const target = last.first_kpi_value != null ? (kind === "%" ? last.first_kpi_value * 100 : last.first_kpi_value) : parsePct(jira?.kpi1v);
     kpis.push({ label: "First KPI · " + k1Name.replace(/ percentage| number| currency/i, ""), target: target || null, actual: a?.val ?? null, unit: kind, lowerBetter: kind === "€" && /cost|cp[a-z]/i.test(k1Name) || undefined, src: "BigQuery" });
   }
-  if (jira?.kpi2) {
+  if (jira?.kpi2 && !ctrOnCTV(jira.kpi2)) {
     const a = kpiActual(jira.kpi2, last);
     kpis.push({ label: "Second KPI · " + jira.kpi2, target: parsePct(jira.kpi2v), actual: a?.val ?? null, unit: "%", src: "Jira" });
   }
   // add other standard metrics as info
-  const isCTV = /ctv|connected tv/i.test(last.product || "");
   [["CTR", "ctr_accumulated"], ["Video completion", "vtr_accumulated"], ["Viewability", "vw_accumulated"]].forEach(([l, k]) => {
     if (l === "CTR" && isCTV) return; // nobody clicks on a TV: CTR means nothing on CTV
     if (last[k] != null && !kpis.some(x => x.label.toLowerCase().includes(l.toLowerCase().split(" ")[0].slice(0,4)))) kpis.push({ label: l, target: null, actual: last[k], unit: "%", src: "BigQuery" });
@@ -1096,15 +1098,20 @@ function analyse(id, rows, jira, streakN) {
     if (total > 0 && elapsed > 0) { pacing = last.units_accumulated / (last.salesforce_configured_units * elapsed / total) * 100; pacingEstimated = true; }
   }
   let status, cls; const why = [];
+  // units per day still needed to finish the booking, vs the current pace (last 3 days)
+  const neededDaily = !ended && last.days_left > 0 && last.salesforce_configured_units > 0 && last.units_accumulated != null ? Math.max(0, last.salesforce_configured_units - last.units_accumulated) / last.days_left : null;
   // PMP running just under the daily goal at 90%+ pacing: that's the fees (PMP usually finishes at 90–95%), not under pacing
   const pmpFees = type === "PMP" && streak >= streakN && pacing != null && pacing >= FULL_PMP && (projRaw == null || projRaw >= FULL_PMP);
-  if (streak >= streakN) why.push(pmpFees ? `just under daily goal ${streak} days in a row: usual PMP fee gap` : `below daily goal ${streak} days in a row`);
-  if (pacing != null && pacing < 95 && !pmpFees) why.push(`pacing ${pacing.toFixed(0)}% (< 95%)`);
+  // below the daily goal for days, but the current pace already covers what's needed to finish: catching up, not under pacing
+  const catchingUp = !ended && !pmpFees && streak >= streakN && projRaw != null && noRisk(type, projRaw);
+  if (streak >= streakN && catchingUp) why.push(`below daily goal ${streak} days in a row, but catching up: ${fmt(avg3)}/day vs ${fmt(neededDaily)}/day needed to finish`);
+  else if (streak >= streakN) why.push(pmpFees ? `just under daily goal ${streak} days in a row: usual PMP fee gap` : `below daily goal ${streak} days in a row`);
+  if (pacing != null && pacing < 95 && !pmpFees && !catchingUp) why.push(`pacing ${pacing.toFixed(0)}% (< 95%)`);
   kpiMiss.forEach(k => why.push(`${k.label.replace(/^(First|Second) KPI · /, "").trim()} ${k.actual.toFixed(2)}% vs ${k.target.toFixed(2)}% target`));
   if (!started && !ended) { status = "NOT STARTED"; cls = "s-na"; }
   else if (ended) { status = `ENDED · ${deliveredPct == null ? "" : endPct(deliveredPct) + " delivered"}`; cls = "s-end"; if (deliveredPct != null && deliveredPct < 99.95 && (last.deal_type || "Direct") !== "PMP") why.push(`ended at ${endPct(deliveredPct)} of booking, under-delivered`); }
-  else if (streak >= streakN && !pmpFees) { status = `UNDER PACING · ${streak} days`; cls = "s-ko"; }
-  else if (kpiMiss.length || (pacing != null && pacing < 95 && !noRisk(type, projRaw))) { status = "TO WATCH"; cls = "s-risk"; }
+  else if (streak >= streakN && !pmpFees && !catchingUp) { status = `UNDER PACING · ${streak} days`; cls = "s-ko"; }
+  else if (kpiMiss.length || catchingUp || (pacing != null && pacing < 95 && !noRisk(type, projRaw))) { status = "TO WATCH"; cls = "s-risk"; }
   else { status = "ON TRACK"; cls = "s-ok"; if (pacing != null && pacing < 95) why.push(`behind to date but projected at ${Math.min(100, projRaw).toFixed(0)}% at the current pace`); }
   const expectedToDate = pacing ? last.units_accumulated / (pacing / 100) : null;
   // flight started before the history window: daily data (chart, weekly insights) only covers the last HISTORY_DAYS days
@@ -1115,7 +1122,7 @@ function analyse(id, rows, jira, streakN) {
   const staleDays = dataDate && expDate > dataDate && (!day(last.start_dt) || day(last.start_dt) <= expDate) ? Math.round((new Date(expDate) - new Date(dataDate)) / 864e5) : 0;
   if (staleDays) why.push(`BigQuery data only up to ${dmy(dataDate)}`);
   return {
-    pmpFees, pacingEstimated, dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
+    pmpFees, pacingEstimated, catchingUp, neededDaily, ctv: isCTV, dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
     projected: projRaw == null ? null : (type !== "PMP" ? Math.min(projRaw, 100) : projRaw), projRaw, spend: !!last.spend,
     name: String(last.product_line_name || "").replace(/\t/g, " · "),
     csm: last.am || jira?.csm || ""
@@ -1230,7 +1237,7 @@ function mainMetric(r) {
   const k = String(r.last?.first_kpi || r.jira?.kpi1 || "").toLowerCase(), pr = String(r.last?.product || "");
   if (k.includes("viewab")) return "viewability";
   if (/complet|vtr|vcr/.test(k)) return "vtr";
-  if (k.includes("ctr") && !/ctv/i.test(pr)) return "ctr";
+  if (k.includes("ctr") && !r.ctv) return "ctr";
   return /video|ctv/i.test(pr) ? "vtr" : "ctr";
 }
 function prevSnapshot(id) {
@@ -1461,10 +1468,12 @@ function buildPrompt() {
       booked_units: L.salesforce_configured_units, delivered_units_to_date: L.units_accumulated,
       pacing_pct_to_date: r.pacing == null ? null : +r.pacing.toFixed(1), pacing_note: r.pacingEstimated ? "no daily goal in BigQuery for this line (e.g. a floor deal): pacing is estimated on a straight line over the flight dates" : undefined, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
       budget_at_risk_eur: r.ended || r.barEur == null ? undefined : Math.round(r.barEur), // booked revenue not delivered if the last-3-days average pace continues
-      avg_daily_units_last_3_days: Math.round(r.avg3), consecutive_days_below_daily_goal: r.streak,
+      avg_daily_units_last_3_days: Math.round(r.avg3), daily_units_needed_to_finish: r.neededDaily == null ? undefined : Math.round(r.neededDaily),
+      catching_up: r.catchingUp ? "behind to date (slow start) but the current pace is above what is needed to deliver in full: the projection is reliable, the line is catching up" : undefined,
+      is_ctv: r.ctv || undefined, consecutive_days_below_daily_goal: r.streak,
       pmp_fee_gap: r.pmpFees || undefined,
       kpis: r.kpis.map(k => ({ kpi: k.label, target: k.target ?? undefined, actual: k.actual, unit: k.unit || "%", lower_is_better: k.lowerBetter || undefined })),
-      focus_period_avg: { ctr_pct: avg("ctr"), vtr_pct: avg("vtr"), viewability_pct: avg("vw") },
+      focus_period_avg: { ctr_pct: r.ctv ? undefined : avg("ctr"), vtr_pct: avg("vtr"), viewability_pct: avg("vw") },
       // benchmark for the campaign's main KPI only (first KPI, else VTR for video / CTR for display), so it's quoted once, not on every line
       market_benchmark: r.bench ? (() => { const m = mainMetric(r), v = r.bench[m + "_pct"]; return v == null ? undefined
         : { market: r.bench.market, scope: `all ${r.bench.market} direct ${r.bench.format} campaigns, last ${BENCH_DAYS} days, impression-weighted`, metric: { ctr: "CTR", vtr: "VTR", viewability: "viewability" }[m], value_pct: v }; })() : undefined,
@@ -1496,7 +1505,7 @@ function buildPrompt() {
   const toneTxt = {
     "Short": `SHORT — the CSM reads it in 15 seconds. Per campaign: ONE or TWO sentences giving the verdict and the single most important reason, with at most 2 figures. No bullets. Whole message under ${mode === "end" ? 160 : 90} words + ${mode === "end" ? 50 : 30} words per extra campaign. The mandatory Strategies bullets are the only exception to these limits.`,
     "Detailed": `DETAILED — a real narrative. Per campaign: a short paragraph that tells the story (how it's going, why, what it means for the client, what we're watching or what we learned), then ${mode === "end" ? "the where-it-worked paragraph and the recommendations" : "nothing else"}. Explain causes when the data shows them (e.g. a weekend dip, a context driving clicks). Max 5 figures per campaign, each one interpreted.`,
-    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. No overall summary sentence after the greeting and no opening sentence under each campaign header: the header already gives the status. Per campaign, "- " bullets only for the metrics that matter, in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / expected; for an ENDED campaign below 100% delivery the verdict is "under-delivered", never "on track"), or just "Metric: value" when that metric has no target. Delivery is ONE bullet that carries delivered vs booked, pacing and (if live) projection together, e.g. "- Delivery: **175 369** of 1.8M, pacing **98.7%**, projected **98.7%** → on track" — never a separate pacing bullet and projection bullet. After the bullets, a conclusion sentence ONLY if it adds something the bullets don't say (a cause, what we're watching); never one that restates them ("Delivery is on track and VTR is above target"). No greeting fluff beyond "Hi <name>,".`
+    "Factual": `FACTUAL — neutral, scannable, no storytelling and no adjectives. No overall summary sentence after the greeting and no opening sentence under each campaign header: the header already gives the status. Per campaign, "- " bullets only for the metrics that matter, in the form "Metric: value vs target → verdict" (verdict = on track / above target / below target / behind / catching up / expected; for an ENDED campaign below 100% delivery the verdict is "under-delivered", never "on track"), or just "Metric: value" when that metric has no target. Delivery is ONE bullet that carries delivered vs booked, pacing and (if live) projection together, e.g. "- Delivery: **175 369** of 1.8M, pacing **98.7%**, projected **98.7%** → on track" — never a separate pacing bullet and projection bullet. After the bullets, a conclusion sentence ONLY if it adds something the bullets don't say (a cause, what we're watching); never one that restates them ("Delivery is on track and VTR is above target"). No greeting fluff beyond "Hi <name>,".`
   }[state.tone] || "";
   const sig = AUTHOR;
   return `You are ${sig}, ${ROLE} at Seedtag. Write a campaign status feedback for the CSM(s), to be posted as a comment in Jira.
@@ -1535,6 +1544,8 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
 - PERFORMANCE campaigns WITHOUT internal report (deal_type "Performance", no "performance_internal_report"): the BigQuery figures are complete — use them. "delivery_measured_in" says what booked / delivered / pacing count: clicks for fixed CPC, impressions for fixed CPM, client spend in € for a dynamic price (maxCPM, dCPC). Write delivery in that unit ("**12 400** of 20 000 clicks", "**€441** of €1 500 spent"). Visits, leads and cost per visit aren't in BigQuery: leave a cost-per-visit or lead KPI out (it has no actual), never say it's missing.
 ${mode === "end" ? `- Only when "targeting_insights" is present, include a section **Where it performed** written as up to 3 short bullets (drop a bullet whose list is empty) — "- **Contexts:** …", "- **Publishers:** …", "- **Devices:** …". Each bullet: one sentence, max 3 figures, saying who led on volume and who stood out (best/worst) on the chosen metric. Use readable names exactly as given (e.g. "Food & drink", not "food-and-drink"). No lists of every value. Content: top contexts and publishers by volume, and those with the best CTR/VTR (only if they had meaningful volume, e.g. ≥ 2% share), plus the device split — from "targeting_insights" — use ONLY the metrics listed in its "metrics" field (the ops lead chose them). Name them plainly (e.g. "automotive and personal finance pages", "schadeautos.nl").
 - Base the recommendations ONLY on what the data shows: "buying_engine_strategies", "targeting_insights" (contexts, publishers, devices), "flight_insights" (weekly trend, weekday pattern, best/worst days) and, for performance, the "tactics" breakdown. No generic advice.` : ""}
+- CATCHING UP: when "catching_up" is present, the line is behind to date only because of a slow start; its current pace ("avg_daily_units_last_3_days") is above "daily_units_needed_to_finish", so it will deliver in full. The delivery verdict is "catching up" (never "behind"), and say why in a few words, e.g. "- Delivery: **27 859** of 75 000, pacing **84.4%**, projected **100%** → catching up (≈3 955/day vs 3 367/day needed)". Don't list the days below the daily goal as a problem.
+- CTV: when "is_ctv" is true, never mention CTR or clicks at all (nobody clicks on a TV), even if a CTR figure appears somewhere in the data.
 - STATUS CONSISTENCY: the status in each header is "status_computed" in plain words. Nothing in the section may contradict it: if the header says "to watch", say what is to watch (the KPI below target, the pace) and never conclude that the campaign is "on track"; if it says "on track", don't call it behind or at risk (a campaign behind to date but projected to deliver in full is on track: say it's catching up).
 - EMPTY = LEFT OUT: never write a line, bullet or section to say data is missing ("no context data available", "no device split"). If a section has nothing to show, drop the whole section, heading included.
 - PMP DEALS: when "pmp_deals" is present (the campaign runs on several deals), add one short line in the campaign's section: how many deals are delivering out of the total, the share of impressions of each delivering deal (biggest first, names as given), and name any deal that isn't delivering (e.g. "**2 of 3 deals delivering:** Contexts **72%**, Audience **28%** · Retargeting isn't delivering"). When "pmp_deals" is absent (single deal), never mention deals.
