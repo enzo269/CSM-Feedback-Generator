@@ -1090,12 +1090,14 @@ function analyse(id, rows, jira, streakN) {
   const kpiMiss = kpis.filter(k => k.target != null && k.actual != null && (k.lowerBetter ? k.actual > k.target : k.actual < k.target));
   const pacing = last.units_pacing_ratio;
   let status, cls; const why = [];
-  if (streak >= streakN) why.push(`below daily goal ${streak} days in a row`);
-  if (pacing != null && pacing < 95) why.push(`pacing ${pacing.toFixed(0)}% (< 95%)`);
+  // PMP running just under the daily goal at 90%+ pacing: that's the fees (PMP usually finishes at 90–95%), not under pacing
+  const pmpFees = type === "PMP" && streak >= streakN && pacing != null && pacing >= FULL_PMP && (projRaw == null || projRaw >= FULL_PMP);
+  if (streak >= streakN) why.push(pmpFees ? `just under daily goal ${streak} days in a row: usual PMP fee gap` : `below daily goal ${streak} days in a row`);
+  if (pacing != null && pacing < 95 && !pmpFees) why.push(`pacing ${pacing.toFixed(0)}% (< 95%)`);
   kpiMiss.forEach(k => why.push(`${k.label.replace(/^(First|Second) KPI · /, "").trim()} ${k.actual.toFixed(2)}% vs ${k.target.toFixed(2)}% target`));
   if (!started && !ended) { status = "NOT STARTED"; cls = "s-na"; }
   else if (ended) { status = `ENDED · ${deliveredPct == null ? "" : endPct(deliveredPct) + " delivered"}`; cls = "s-end"; if (deliveredPct != null && deliveredPct < 99.95 && (last.deal_type || "Direct") !== "PMP") why.push(`ended at ${endPct(deliveredPct)} of booking, under-delivered`); }
-  else if (streak >= streakN) { status = `UNDER PACING · ${streak} days`; cls = "s-ko"; }
+  else if (streak >= streakN && !pmpFees) { status = `UNDER PACING · ${streak} days`; cls = "s-ko"; }
   else if (kpiMiss.length || (pacing != null && pacing < 95 && !noRisk(type, projRaw))) { status = "TO WATCH"; cls = "s-risk"; }
   else { status = "ON TRACK"; cls = "s-ok"; if (pacing != null && pacing < 95) why.push(`behind to date but projected at ${Math.min(100, projRaw).toFixed(0)}% at the current pace`); }
   const expectedToDate = pacing ? last.units_accumulated / (pacing / 100) : null;
@@ -1107,7 +1109,7 @@ function analyse(id, rows, jira, streakN) {
   const staleDays = dataDate && expDate > dataDate && (!day(last.start_dt) || day(last.start_dt) <= expDate) ? Math.round((new Date(expDate) - new Date(dataDate)) / 864e5) : 0;
   if (staleDays) why.push(`BigQuery data only up to ${dmy(dataDate)}`);
   return {
-    dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
+    pmpFees, dataDate, expDate, staleDays, truncated, avg3, bar, barEur, why, id, jira, last, daily, streak, pacing, kpis, kpiMiss, status, cls, pm, expectedToDate, type, ended, deliveredPct,
     projected: projRaw == null ? null : (type !== "PMP" ? Math.min(projRaw, 100) : projRaw), projRaw, spend: !!last.spend,
     name: String(last.product_line_name || "").replace(/\t/g, " · "),
     csm: last.am || jira?.csm || ""
@@ -1454,6 +1456,7 @@ function buildPrompt() {
       pacing_pct_to_date: r.pacing, projected_end_of_campaign_delivery_pct_of_booking_at_current_pace: r.ended ? undefined : r.projected && +r.projected.toFixed(1),
       budget_at_risk_eur: r.ended || r.barEur == null ? undefined : Math.round(r.barEur), // booked revenue not delivered if the last-3-days average pace continues
       avg_daily_units_last_3_days: Math.round(r.avg3), consecutive_days_below_daily_goal: r.streak,
+      pmp_fee_gap: r.pmpFees || undefined,
       kpis: r.kpis.map(k => ({ kpi: k.label, target: k.target ?? undefined, actual: k.actual, unit: k.unit || "%", lower_is_better: k.lowerBetter || undefined })),
       focus_period_avg: { ctr_pct: avg("ctr"), vtr_pct: avg("vtr"), viewability_pct: avg("vw") },
       // benchmark for the campaign's main KPI only (first KPI, else VTR for video / CTR for display), so it's quoted once, not on every line
@@ -1533,6 +1536,7 @@ ${mode === "end" ? `- Only when "targeting_insights" is present, include a secti
 - BUDGET AT RISK: mention it ONLY when "budget_at_risk_eur" is present. When it's absent there is no budget at risk — don't write "€0 at risk" or "no budget at risk" either. A direct or performance campaign projected at 98% or more will deliver in full (say so: "on track to deliver in full"); a PMP projected at 90% or more is the usual PMP finish, not a risk.
 - NO DAY-BY-DAY STORY: never narrate delivery day by day — no first-day volume vs goal, no "from <date> the line was on or above goal", no daily highs and lows. Speak in cumulative figures (delivered to date or final vs booking, pacing, projection). Same for KPIs: give the cumulative value vs target, never a trend over time ("CTR trend", "went from X on <date> to Y", peaks, weekly lows) and never a comparison with a previous update ("up from X since last week"). The daily data and "flight_insights" are only there to back the recommendations.
 - ENDED CAMPAIGNS: a finished direct or performance campaign below 100% of its booking is NOT on track — never call it "on track" or "fully delivered". Say it under-delivered and by how much (e.g. "**99.4%** delivered, 17 000 impressions short"). Only 100% is full delivery. For an ended PMP, 90–95% is the usual finish: say so, but don't call it "on track" either.
+- PMP FEES: when "pmp_fee_gap" is true, the PMP line is running just under its daily goal while pacing / projection stay at 90%+. That's the fees, not under pacing: say it in a few words ("slightly under the daily goal, as usual on PMP because of the fees") and never call it under pacing, behind or a gap to watch. More generally, for any PMP line a pacing or projection between 90% and 100% is the usual PMP finish because of fees: say so instead of flagging it.
 - Delivery rules: DIRECT and PERFORMANCE campaigns never deliver or spend more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
 - Never recommend changing or adding creatives.
 - Use only the numbers provided. CTR with 2 decimals, other percentages with 1. Big numbers with spaces as thousands separators. Never invent data. If a KPI has no actual value, leave it out.
