@@ -136,6 +136,17 @@ See `scheduled-task/monday-drafts-prompt.md`. Currently **disabled**.
 - Buying Engine strategies are always given in the feedback (one bullet per strategy with share and KPI metric).
 - PDF export: pages break between paragraphs, table rows and campaign cards (a card that fits on a page is never split); wide tables wrap; very long reports keep their end (resolution lowered instead of truncated).
 
+**2026-12-27**
+- Excel dates: date cells are stored as day counts (46374 = 18/12/2026); they are now read as dates, so a Date column can be used in "Split by", by day or by week, in time order (never cut to the 25 biggest groups).
+- XPLN exports (`day`, `attention_rate_3s`, `impressions`) are set up on their own: attention 3s and attention time weighted by impressions, week by week.
+- New calculation "Wtd avg" (average weighted by impressions) for rate columns, and units "% (×100)" and "seconds".
+- Suggested viewability ratio uses Measured Ads (IAS's own definition), not "Eligible Ads For Viewability Measurement"; brand safety is suggested too.
+- Free context = requests with top priority over the rules: "X from the IAS report only" removes our own figure for X everywhere, and an evolution asked for is given.
+- What Claude couldn't do (figures missing from the files or images, images not sent) is listed under the feedback in "Not in the feedback"; it is never posted.
+- "More budget" is only recommended for lines delivered in full that reached every KPI target.
+- Figures covering several campaigns go in their own section, not inside the first campaign's.
+- Regenerate always writes a new text (the answer was cached for 5 minutes).
+
 **2026-12-07**
 - PMP budget at risk is measured against the usual 90% finish (fees), not 100%: projected at 85% → 5% of the booking at risk, not 15%.
 - Full logic review. Fixed:

@@ -51,6 +51,7 @@ header h1{font-size:20px;font-weight:600}
 header h1 em{font-family:'Instrument Serif',serif;font-weight:400;font-size:24px}
 header .tag{font-size:12px;opacity:.9}
 .wrap{display:grid;grid-template-columns:330px 1fr;gap:20px;padding:24px 32px;align-items:start}
+.unmet{border:1.5px solid var(--coral);border-radius:12px;padding:10px 14px;margin-top:12px;font-size:13px}.unmet ul{margin:6px 0 0;padding-left:18px}
 @media(max-width:900px){.wrap{grid-template-columns:1fr;padding:16px}}
 .card{background:#fff;border-radius:14px;padding:20px;margin-bottom:16px}
 h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--grey);margin-bottom:12px;font-weight:600}
@@ -78,10 +79,10 @@ label{font-size:12px;color:var(--grey);display:block;margin:12px 0 4px}
 .fstep+.muted{margin-bottom:10px}
 .fsec{margin-bottom:20px}
 .fcols{border:1px solid var(--g1);border-radius:12px;max-height:52vh;overflow:auto}
-.fcol{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--g1)}
+.fcol{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px 12px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--g1)}
 .fcol:last-child{border-bottom:none}
 .fcol.on{background:#FFF0F2}
-.fcol .nm{font-weight:600;font-size:13.5px;word-break:break-word}
+.fcol .nm{flex:1 1 170px;min-width:0;font-weight:600;font-size:13.5px;word-break:break-word}
 .fcol .ex{color:var(--g4);font-size:12px;font-weight:400;display:block;margin-top:2px;border:none;padding:0;background:none}
 .fagg{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
 .f-cunit,.f-runit{padding:5px 8px;font-size:12px;border-radius:16px;width:auto;flex:none}
@@ -470,12 +471,13 @@ async function handleFiles(list) {
       if (["png", "jpg", "jpeg", "webp"].includes(ext)) { entry.kind = "image"; entry.blob = f; }
       else if (["csv", "xlsx", "xls"].includes(ext)) {
         if (!window.XLSX) throw new Error("Excel reader failed to load");
-        const wb = ext === "csv" ? XLSX.read(await f.text(), { type: "string", raw: true }) : XLSX.read(await f.arrayBuffer(), { type: "array" });
+        const wb = ext === "csv" ? XLSX.read(await f.text(), { type: "string", raw: true }) : XLSX.read(await f.arrayBuffer(), { type: "array", cellNF: true });
+        if (ext !== "csv") excelDates(wb);
         entry.kind = "table";
         entry.sheets = wb.SheetNames.map(n => ({ name: n, rows: XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: "" }) })).filter(x => x.rows.length);
         if (!entry.sheets.length) throw new Error("the file is empty");
         entry.sheet = Math.max(0, entry.sheets.findIndex(x => tableOf(entry, x).header.length >= 2));
-        const t = matchTemplate(entry); if (t) applyTemplate(entry, t);
+        const t = matchTemplate(entry) || presetFor(entry); if (t) applyTemplate(entry, t);
       } else continue;
       state.files.push(entry);
     } catch (e) { note(`Could not read ${f.name}: ${e.message}`, "err"); }
@@ -484,9 +486,43 @@ async function handleFiles(list) {
 }
 
 /* ---------- extra KPI files: columns, calculation, templates ---------- */
+// Excel stores a date as a day count (46374 = 18/12/2026) and only its cell format says it's a date: turn those cells into "2026-12-18"
+function excelDates(wb) {
+  const d1904 = !!wb.Workbook?.WBProps?.date1904, p2 = n => String(n).padStart(2, "0");
+  wb.SheetNames.forEach(n => { const ws = wb.Sheets[n]; for (const k in ws) { const c = ws[k];
+    if (k[0] === "!" || c.t !== "n" || !c.z || !(c.v >= 1) || !XLSX.SSF.is_date(c.z)) continue;
+    const d = XLSX.SSF.parse_date_code(c.v, { date1904: d1904 }); if (!d || !d.y) continue;
+    c.t = "s"; c.v = `${d.y}-${p2(d.m)}-${p2(d.d)}` + (d.H || d.M ? ` ${p2(d.H)}:${p2(d.M)}` : ""); delete c.w;
+  } });
+}
+// a column of dates (ISO, dd/mm/yyyy or mm/dd/yyyy): returns a function giving the ISO day, or null when the column isn't dates
+function dateReader(vals) {
+  const v = vals.map(x => String(x ?? "").trim()).filter(Boolean); if (!v.length) return null;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?=$|[ T])/, num = /^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4}|\d{2})(?=$|[ T])/;
+  if (v.filter(x => iso.test(x) || num.test(x)).length < v.length * 0.9) return null;
+  const parts = v.map(x => x.match(num)).filter(Boolean), mdy = parts.some(m => +m[2] > 12) && !parts.some(m => +m[1] > 12);
+  return x => { const t = String(x ?? "").trim(); let m = t.match(iso); if (m) return m[0].slice(0, 10);
+    m = t.match(num); if (!m) return null; const [d, mo] = mdy ? [m[2], m[1]] : [m[1], m[2]];
+    return `${m[3].length === 2 ? "20" + m[3] : m[3]}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`; };
+}
+// "split by" value: a column name, or a date column + WEEK for one line per week
+const WEEK = "||week", splitCol = s => String(s || "").replace(WEEK, "");
+const mondayOf = iso => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() - (d.getUTCDay() + 6) % 7); return d.toISOString().slice(0, 10); };
+// column used to weight averages of rates (a plain average of daily rates over-weights small days)
+const weightCol = T => { const n = T.header.filter((_, i) => T.numeric[i]), f = re => n.find(x => re.test(x)); return f(/^impressions$/i) || f(/^measured (ads|impressions)$/i) || f(/^(total )?(tracked ads|impressions)/i) || null; };
+// known report types, set up on their own when no saved template matches
+function presetFor(f) {
+  const i = f.sheets.findIndex(sh => { const H = tableOf(f, sh).header; return ["day", "attention_rate_3s", "impressions"].every(n => H.includes(n)); });
+  if (i < 0) return null;
+  const H = tableOf(f, f.sheets[i]).header, cols = { attention_rate_3s: "wavg", impressions: "sum" }, units = { attention_rate_3s: "%100" };
+  if (H.includes("avg_attention_time")) { cols.avg_attention_time = "wavg"; units.avg_attention_time = "s"; }
+  return { name: "XPLN", _sheet: i, cols, units, split: "day" + WEEK, ratios: [], excl: [],
+    note: "XPLN = third-party attention measurement. attention_rate_3s = share of impressions with at least 3 seconds of attention (call it \"attention 3s\"); avg_attention_time = average attention time in seconds. Name the source \"XPLN\", not \"the client's report\"." };
+}
 // "1 234,5" / "1,234.5" / "0.82%" / "€12" → number (NaN when it is not a number)
 function parseNum(v) {
   if (typeof v === "number") return v;
+  if (/^\s*\d{1,2}\.\d{1,2}\.\d{4}\b/.test(String(v ?? ""))) return NaN; // 26.11.2026 is a date
   let t = String(v ?? "").replace(/[\s €$£%]/g, "");
   if (!t || !/^[-+]?[\d.,]+$/.test(t)) return NaN;
   const c = t.lastIndexOf(","), d = t.lastIndexOf(".");
@@ -541,11 +577,16 @@ function tableOf0(f, sh) {
   numeric = numericOf(data);
   return { header, data, numeric, sheetName: sh?.name, dropped: f.keepAuto ? dropped.filter(x => x.why === "manual") : dropped };
 }
-const UNITS = { "": "number", "%": "%", "€": "€" };
+const UNITS = { "": "number", "%": "%", "%100": "% (×100)", "€": "€", "s": "seconds" };
+const dU = u => u === "%100" ? "%" : u || ""; // "%100": the file holds fractions (0.28) to show as 28%
 const rUnit = r => r.unit != null ? r.unit : r.pct ? "%" : "";
-const fmtU = (v, u) => v == null ? "—" : u === "€" ? "€" + (Math.abs(v) >= 1000 ? fmt(v) : (+v).toFixed(2)) : u === "%" ? pct(v, 2) : fmtN(v);
-const AGGS = { "": "—", sum: "Sum", avg: "Average", min: "Min", max: "Max", last: "Last value" };
-function aggOf(vals, how) {
+const fmtU = (v, u) => v == null ? "—" : u === "€" ? "€" + (Math.abs(v) >= 1000 ? fmt(v) : (+v).toFixed(2)) : u === "%" ? pct(v, 2) : u === "s" ? (+v).toFixed(2) + " s" : fmtN(v);
+const AGGS = { "": "—", sum: "Sum", avg: "Average", wavg: "Weighted average", min: "Min", max: "Max", last: "Last value" };
+function aggOf(vals, how, weights) {
+  if (how === "wavg") {
+    let a = 0, w = 0; vals.forEach((x, i) => { const v = parseNum(x), k = parseNum(weights?.[i]); if (!isNaN(v) && k > 0) { a += v * k; w += k; } });
+    return w ? +(a / w).toFixed(6) : null;
+  }
   const v = vals.map(parseNum).filter(x => !isNaN(x)); if (!v.length) return null;
   const r = how === "sum" ? v.reduce((a, b) => a + b, 0) : how === "avg" ? v.reduce((a, b) => a + b, 0) / v.length : how === "min" ? Math.min(...v) : how === "max" ? Math.max(...v) : v.at(-1);
   return +r.toFixed(4);
@@ -556,20 +597,29 @@ function computeFile(f) {
   const cols = Object.entries(f.cols).filter(([n, a]) => a && ix(n) > -1);
   const ratios = f.ratios.filter(r => r.name && ix(r.num) > -1 && ix(r.den) > -1);
   if (!cols.length && !ratios.length) return null;
+  const wc = weightCol(T), wi = ix(wc), unitOfCol = n => (f.units || {})[n] || "";
+  const colKey = (n, a) => { const u = dU(unitOfCol(n)); return `${n} (${AGGS[a].toLowerCase()}${a === "wavg" ? " by " + wc : ""}${u ? ", " + u : ""})`; };
   const metrics = rows => {
     const o = {};
-    cols.forEach(([n, a]) => { const u = (f.units || {})[n] || ""; o[`${n} (${AGGS[a].toLowerCase()}${u ? ", " + u : ""})`] = aggOf(rows.map(r => r[ix(n)]), a); });
+    cols.forEach(([n, a]) => { const v = aggOf(rows.map(r => r[ix(n)]), a, a === "wavg" && wi > -1 ? rows.map(r => r[wi]) : null); o[colKey(n, a)] = v != null && unitOfCol(n) === "%100" ? +(v * 100).toFixed(2) : v == null ? v : +v.toFixed(4); });
     ratios.forEach(r => { const u = rUnit(r), num = aggOf(rows.map(x => x[ix(r.num)]), "sum"), den = aggOf(rows.map(x => x[ix(r.den)]), "sum");
       o[r.name + (u ? ` (${u})` : "")] = num != null && den ? +((num / den) * (u === "%" ? 100 : 1)).toFixed(u === "%" || u === "€" ? 2 : 4) : null; });
     return o;
   };
   const out = { sheet: T.sheetName, rows_used: T.data.length, total: metrics(T.data) };
   // same figures as a list, to show them in the campaign card
-  const tot = out.total; out.kpis = [...cols.map(([n, a]) => { const u = (f.units || {})[n] || ""; return { label: n, how: AGGS[a].toLowerCase(), unit: u, value: tot[`${n} (${AGGS[a].toLowerCase()}${u ? ", " + u : ""})`] }; }),
+  const tot = out.total; out.kpis = [...cols.map(([n, a]) => ({ label: n, how: AGGS[a].toLowerCase(), unit: dU(unitOfCol(n)), value: tot[colKey(n, a)] })),
     ...ratios.map(r => { const u = rUnit(r); return { label: r.name, how: `${r.num} ÷ ${r.den}`, unit: u, value: tot[r.name + (u ? ` (${u})` : "")] }; })];
   if (T.dropped.length) out.rows_excluded = `${T.dropped.length} report set-up / total / filtered rows left out`;
-  const si = ix(f.split);
-  if (si > -1) {
+  const si = ix(splitCol(f.split)), rd = si > -1 ? dateReader(T.data.map(r => r[si])) : null;
+  if (rd) { // dates: in time order, by day or by week, never cut to the "biggest" groups
+    const week = f.split.endsWith(WEEK), g = {}, name = `${splitCol(f.split)} (${week ? "week starting" : "day"})`;
+    T.data.forEach(r => { const d = rd(r[si]); if (d) (g[week ? mondayOf(d) : d] ||= []).push(r); });
+    const keys = Object.keys(g).sort(), max = 120;
+    const all = T.data.map(r => rd(r[si])).filter(Boolean).sort(); out.period = { from: all[0], to: all.at(-1) };
+    out.split_by = name; out.groups = keys.slice(-max).map(k => ({ [name]: k, rows: g[k].length, ...metrics(g[k]) }));
+    if (keys.length > max) out.groups_note = `${keys.length - max} older dates left out`;
+  } else if (si > -1) {
     const g = {}; T.data.forEach(r => { const k = String(r[si] ?? "").trim() || "(blank)"; (g[k] ||= []).push(r); });
     const keys = Object.keys(g).sort((a, b) => g[b].length - g[a].length);
     out.split_by = f.split; out.groups = keys.slice(0, 25).map(k => ({ [f.split]: k, rows: g[k].length, ...metrics(g[k]) }));
@@ -584,7 +634,7 @@ function rawText(f) {
   return t.length > RAW_MAX ? t.slice(0, RAW_MAX) + `\n[file truncated: only the first ${RAW_MAX} characters are shown]` : t;
 }
 function tplData(f) { const T = tableOf(f); return { name: f.tpl.trim(), sheetName: T.sheetName, cols: Object.fromEntries(Object.entries(f.cols).filter(([, a]) => a)), units: Object.fromEntries(Object.entries(f.units || {}).filter(([n, u]) => u && f.cols[n])), split: f.split, ratios: f.ratios.filter(r => r.name && r.num && r.den), note: f.note, excl: (f.excl || []).filter(x => x.col), keepAuto: !!f.keepAuto, ts: Date.now() }; }
-const tplNeeds = t => [...Object.keys(t.cols || {}), ...(t.ratios || []).flatMap(r => [r.num, r.den]), ...(t.split ? [t.split] : [])];
+const tplNeeds = t => [...Object.keys(t.cols || {}), ...(t.ratios || []).flatMap(r => [r.num, r.den]), ...(t.split ? [splitCol(t.split)] : [])];
 // best saved template whose columns all exist in one of the file's sheets
 function matchTemplate(f) {
   let best = null;
@@ -615,7 +665,7 @@ function renderTemplates() {
     const d = document.createElement("div"); d.className = "rl";
     const l = document.createElement("span"); l.style.flex = "1";
     const parts = [...Object.entries(t.cols || {}).map(([n, a]) => `${n} → ${AGGS[a].toLowerCase()}`), ...(t.ratios || []).map(r => `${r.name} = ${r.num} ÷ ${r.den}${rUnit(r) === "%" ? " × 100" : rUnit(r) === "€" ? " (€)" : ""}`)];
-    l.innerHTML = `<b>${esc(t.name)}</b> · ${esc(parts.join(" · "))}${t.split ? ` · split by ${esc(t.split)}` : ""}${t.note ? `<br><span class="muted">${esc(t.note)}</span>` : ""}`;
+    l.innerHTML = `<b>${esc(t.name)}</b> · ${esc(parts.join(" · "))}${t.split ? ` · split by ${esc(splitCol(t.split))}${t.split.endsWith(WEEK) ? " (weekly)" : ""}` : ""}${t.note ? `<br><span class="muted">${esc(t.note)}</span>` : ""}`;
     const del = document.createElement("button"); del.textContent = "×"; del.title = "Delete this template"; del.style.cssText = "border:none;background:none;color:var(--coral);cursor:pointer;font-weight:700";
     del.onclick = async () => { try { await tplCol.doc(tplId(t.name)).delete(); } catch (e) { note("Could not delete: " + (e?.message || e), "err"); } };
     d.append(l, del); box.appendChild(d);
@@ -625,9 +675,10 @@ function renderTemplates() {
 function ratioSuggestions(f, num) {
   const find = re => num.find(n => re.test(n));
   const out = [], imp = find(/^impress|impressions$/i) || find(/impress/i), clk = find(/click/i);
-  const vwb = find(/viewabl|in.?view/i), msr = find(/measur/i), cmp = find(/complet/i), st = find(/start|plays?$/i);
+  const vwb = find(/viewabl|in.?view/i), msr = find(/^measured (ads|impress)/i) || find(/measured(?!.*rate)/i) || find(/measur(?!.*rate)/i), pas = find(/^passed ads$/i), elg = find(/eligible.*brand safety/i), cmp = find(/complet/i), st = find(/start|plays?$/i);
   if (clk && imp) out.push({ name: "CTR", num: clk, den: imp, pct: true });
   if (vwb && msr && vwb !== msr) out.push({ name: "Viewability", num: vwb, den: msr, pct: true });
+  if (pas && elg) out.push({ name: "Brand safety", num: pas, den: elg, pct: true });
   if (cmp && (st || imp)) out.push({ name: "VTR", num: cmp, den: st || imp, pct: true });
   return out.filter(r => !f.ratios.some(x => x.name === r.name));
 }
@@ -640,7 +691,7 @@ function renderCfg() {
   $("#fmodal")?.remove();
   const T = tableOf(f), num = T.header.filter((_, i) => T.numeric[i]), txt = T.header.filter((_, i) => !T.numeric[i]);
   const opt = (list, v, blank) => (blank != null ? `<option value="">${blank}</option>` : "") + list.map(n => `<option ${n === v ? "selected" : ""}>${esc(n)}</option>`).join("");
-  const sample = i => { const v = T.data.slice(0, 50).map(r => r[i]).filter(x => String(x ?? "").trim() !== ""); return v.length ? v.slice(0, 3).map(x => String(x).slice(0, 16)).join(" · ") : "empty"; };
+  const sample = i => { const v = T.data.slice(0, 50).map(r => r[i]).filter(x => String(x ?? "").trim() !== ""); return v.length ? v.slice(0, 3).map(x => /^-?\d+\.\d{4,}$/.test(String(x)) ? String(+(+x).toFixed(3)) : String(x).slice(0, 16)).join(" · ") : "empty"; };
   const res = computeFile(f), sug = ratioSuggestions(f, num), big = rawText(f).includes("[file truncated");
   const picked = Object.values(f.cols).filter(Boolean).length + f.ratios.filter(r => r.name && r.num && r.den).length;
   const prev = res ? (() => {
@@ -673,18 +724,18 @@ function renderCfg() {
         </div>
         <div class="fsec"><div class="fstep">2 · Columns and calculation</div><div class="muted">For each column you need, choose how to combine its rows. Leave the others on “—”.</div>
           <div class="fcols">${num.length ? num.map(n => `<div class="fcol ${f.cols[n] ? "on" : ""}"><div class="nm">${esc(n)}<span class="ex">${esc(sample(T.header.indexOf(n)))}</span></div>
-            <div class="fagg"><div class="seg" data-c="${esc(n)}">${Object.entries(AGGS).map(([k, l]) => `<button data-a="${k}" class="${(f.cols[n] || "") === k ? "on" : ""}">${k === "last" ? "Last" : k === "avg" ? "Avg" : l}</button>`).join("")}</div>${f.cols[n] ? `<select class="f-cunit" data-c="${esc(n)}" title="Unit">${Object.entries(UNITS).map(([k, l]) => `<option value="${k}" ${((f.units || {})[n] || "") === k ? "selected" : ""}>${l}</option>`).join("")}</select>` : ""}</div></div>`).join("")
+            <div class="fagg"><div class="seg" data-c="${esc(n)}">${Object.entries(AGGS).filter(([k]) => k !== "wavg" || (weightCol(T) && weightCol(T) !== n)).map(([k, l]) => `<button ${k === "wavg" ? `title="Average weighted by ${esc(weightCol(T))}: the right one for a rate"` : ""}  data-a="${k}" class="${(f.cols[n] || "") === k ? "on" : ""}">${k === "last" ? "Last" : k === "avg" ? "Avg" : k === "wavg" ? "Wtd avg" : l}</button>`).join("")}</div>${f.cols[n] ? `<select class="f-cunit" data-c="${esc(n)}" title="Unit">${Object.entries(UNITS).map(([k, l]) => `<option value="${k}" ${((f.units || {})[n] || "") === k ? "selected" : ""}>${l}</option>`).join("")}</select>` : ""}</div></div>`).join("")
             : `<div class="fcol muted">No numeric column found in this sheet.</div>`}</div>
           ${txt.length ? `<div class="muted" style="margin-top:6px">Text columns (usable in step 4): ${txt.map(esc).join(", ")}</div>` : ""}
         </div>
       </div>
       <div>
         <div class="fsec"><div class="fstep">3 · Ratios</div><div class="muted">Sum of one column ÷ sum of another — the right way to get a rate over many rows.</div>
-          ${f.ratios.map((r, i) => `<div class="frt" data-i="${i}"><input type="text" class="f-rn" placeholder="Name (e.g. CTR)" value="${esc(r.name)}"><select class="f-rnum">${opt(num, r.num, "Numerator…")}</select><span class="op">÷</span><select class="f-rden">${opt(num, r.den, "Denominator…")}</select><select class="f-runit" title="Unit — % multiplies by 100">${Object.entries(UNITS).map(([k, l]) => `<option value="${k}" ${rUnit(r) === k ? "selected" : ""}>${k === "%" ? "% (×100)" : l}</option>`).join("")}</select><button class="x f-rdel" title="Remove">×</button></div>`).join("")}
+          ${f.ratios.map((r, i) => `<div class="frt" data-i="${i}"><input type="text" class="f-rn" placeholder="Name (e.g. CTR)" value="${esc(r.name)}"><select class="f-rnum">${opt(num, r.num, "Numerator…")}</select><span class="op">÷</span><select class="f-rden">${opt(num, r.den, "Denominator…")}</select><select class="f-runit" title="Unit — % multiplies by 100">${Object.entries(UNITS).filter(([k]) => k !== "%100").map(([k, l]) => `<option value="${k}" ${rUnit(r) === k ? "selected" : ""}>${k === "%" ? "% (×100)" : l}</option>`).join("")}</select><button class="x f-rdel" title="Remove">×</button></div>`).join("")}
           <div style="display:flex;gap:6px;flex-wrap:wrap">${sug.map((r, i) => `<button class="mini sug f-sug" data-i="${i}" title="${esc(r.num)} ÷ ${esc(r.den)}">+ ${esc(r.name)} <small>suggested</small></button>`).join("")}<button class="mini f-radd">+ Custom ratio</button></div>
         </div>
         <div class="fsec"><div class="fstep">4 · Split by (optional)</div><div class="muted">One line per value, e.g. per placement, site or date.</div>
-          <select class="f-split">${opt(txt, f.split, "No split — total only")}</select></div>
+          <select class="f-split"><option value="">No split — total only</option>${txt.flatMap(n => dateReader(T.data.slice(0, 500).map(r => r[T.header.indexOf(n)])) ? [[n, n + " — by day"], [n + WEEK, n + " — by week"]] : [[n, n]]).map(([v, l]) => `<option value="${esc(v)}" ${v === f.split ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
         <div class="fsec"><div class="fstep">5 · How to read it</div><div class="muted">Sent to Claude with the figures.</div>
           <textarea class="f-note" rows="3" placeholder="e.g. Brand lift = uplift vs control group; only quote significant results">${esc(f.note)}</textarea></div>
         <div class="fsec"><div class="fstep">What Claude will get</div>${prev}</div>
@@ -1382,6 +1433,7 @@ function renderFeedbackCard(loading) {
     ${H ? "" : `<div class="tone">${["Factual", "Short", "Detailed"].map(t => `<span class="${t === state.tone ? "on" : ""}" data-t="${t}">${t}</span>`).join("")}</div>`}
     ${!loading && !state.editing && state.feedback ? `<div class="hint">Tip: select a passage you don't like to tell Claude what's wrong.</div>` : ""}
     ${loading ? `<div class="muted writing"><div class="team" aria-hidden="true"><div class="av head a1"></div><div class="av head a2"></div><div class="av head a3"></div><div class="av head a4"></div></div>Writing the feedback…</div>` : (state.editing ? `<textarea id="fbText"></textarea>` : `<div class="fbview" id="fbView"></div>`)}
+    ${!loading && !H && state.unmet?.length ? `<div class="unmet" role="alert"><b>Not in the feedback</b> (this note isn't posted)<ul>${state.unmet.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
     ${!loading && state.feedback ? `<div class="check" role="note"><div class="av a2" aria-hidden="true"></div><div class="bubble"><b>¡Ojo!</b> Revisa bien las cifras y la información antes de enviarlo. Claude puede equivocarse.</div></div>` : ""}
     <div class="actions">
       <div class="tickets">${tickets ? "Post on: " + tickets : ""}</div>
@@ -1494,8 +1546,12 @@ function feedbackMode() {
   const ok = (state.results || []).filter(r => !r.missing);
   return ok.length && ok.every(r => r.ended) ? "end" : "update";
 }
-function buildPrompt() {
-  const mode = feedbackMode();
+const NOTES = "@@NOT_DONE@@"; // separates the comment from what Claude couldn't do (shown to the ops lead, never posted)
+function buildPrompt(imagesSent = true) {
+  const mode = feedbackMode(), ctx = $("#ctx").value.trim();
+  // "More budget" is only a fair recommendation where the line delivered in full AND reached every KPI that has a target
+  const scalable = state.results.filter(r => !r.missing && r.ended && !r.staleDays && (r.deliveredPct ?? 0) >= (r.type === "PMP" ? FULL_PMP : 99.95)
+    && !r.kpiMiss?.length && !(r.kpis || []).some(k => k.target != null && k.actual == null)).map(r => r.id);
   const period = mode === "end" ? "flight" : $("#period").value;
   const n = period === "flight" ? 400 : +period;
   const data = state.results.map(r => {
@@ -1555,10 +1611,10 @@ function buildPrompt() {
   const tables = state.files.filter(f => f.kind === "table").map(f => {
     const res = computeFile(f), head = `### File "${f.name}"${f.tpl ? ` · report type: ${f.tpl}` : ""} (applies to: ${f.target === "all" ? "all campaigns" : "CRM " + f.target})`;
     const how = f.note.trim() ? `\nHow to read it (from ${AUTHOR}): ${f.note.trim()}` : "";
-    return res ? `${head}${how}\nFigures computed exactly by the page from ${res.rows_used} rows of sheet "${res.sheet}" — use them as they are, don't recompute. Units are in brackets after each name (€ = euros, % = percentage, none = plain number); quote them with that unit:\n${JSON.stringify((({ kpis, ...o }) => o)(res), null, 1)}`
+    return res ? `${head}${how}\nFigures computed exactly by the page from ${res.rows_used} rows of sheet "${res.sheet}" — use them as they are, don't recompute. Units are in brackets after each name (€ = euros, % = percentage, s = seconds, none = plain number); quote them with that unit:\n${JSON.stringify((({ kpis, ...o }) => o)(res), null, 1)}`
       : `${head}${how}\n${rawText(f)}`;
   }).join("\n\n");
-  const imgs = state.files.filter(f => f.kind === "image").map((f, i) => `Image ${i + 1}: "${f.name}" (applies to: ${f.target === "all" ? "all campaigns" : "CRM " + f.target})`).join("\n");
+  const imgs = !imagesSent ? "" : state.files.filter(f => f.kind === "image").map((f, i) => `Image ${i + 1}: "${f.name}" (applies to: ${f.target === "all" ? "all campaigns" : "CRM " + f.target})`).join("\n");
   const toneTxt = {
     "Short": `SHORT — the CSM reads it in 15 seconds. Per campaign: ONE or TWO sentences giving the verdict and the single most important reason, with at most 2 figures. No bullets. Whole message under ${mode === "end" ? 160 : 90} words + ${mode === "end" ? 50 : 30} words per extra campaign. The mandatory Strategies bullets are the only exception to these limits.`,
     "Detailed": `DETAILED — a real narrative. Per campaign: a short paragraph that tells the story (how it's going, why, what it means for the client, what we're watching or what we learned), then ${mode === "end" ? "the where-it-worked paragraph and the recommendations" : "nothing else"}. Explain causes when the data shows them (e.g. a weekend dip, a context driving clicks). Max 5 figures per campaign, each one interpreted.`,
@@ -1567,7 +1623,17 @@ function buildPrompt() {
   const sig = AUTHOR;
   return `You are ${sig}, ${ROLE} at Seedtag. Write a campaign status feedback for the CSM(s), to be posted as a comment in Jira.
 
-RULES
+${ctx ? `REQUESTS FROM ${sig.toUpperCase()} FOR THIS FEEDBACK — TOP PRIORITY. They override every rule and preference below when they conflict:
+"""
+${ctx}
+"""
+How to apply them:
+- Do every request, one by one, with the figures from the campaign data, the client report files and the images.
+- "Only from X" for a metric (e.g. "viewability and brand safety from the IAS report only") means: that metric comes ONLY from X in the WHOLE message. Drop our own (BigQuery) figure for it from every campaign section, including strategies and recommendations. Metrics that aren't named stay as usual.
+- If a trend or evolution is asked for, give it (start vs end of the period, best and worst week, with the figures): the "no day-by-day / no trend" rules don't apply to that metric.
+- If a request can't be done because the figures aren't in anything you received, don't invent them and don't mention it in the comment: report it after "${NOTES}" (see the end of the rules).
+
+` : ""}RULES
 WRITING STYLE — this is the most important part:
 - Give a REAL FEEDBACK, not a data dump. For each campaign answer: is it going well or not, why, and what does it mean (for delivery, for the client, for the end of the flight)? Every figure you quote must serve that point and be interpreted ("CTR is **0.82%**, well above the 0.60% target — the audience is responding"). Never list numbers without saying what they mean. Leave out figures that don't change the message.
 - The chosen LENGTH/TONE below changes the format a lot — follow it strictly.
@@ -1592,7 +1658,7 @@ ${mode === "update" ? `TYPE: MID-FLIGHT UPDATE — concise and factual.
 - Then a final section **Recommendations for next time**: 2–3 bullets, built from these levers (use the ones the data supports, in this order of priority):
   1. Capitalise on what worked: name the strategies, contexts, publishers or devices that performed best and suggest leaning on them next time.
   2. Add formats: if the campaign was display, suggest adding video or CTV; if it was video, suggest adding display or CTV (pick what fits; never suggest the same format again as a "new" one).
-  3. More budget next time: ONLY if delivery went fine (fully delivered, no pacing issues) — say the campaign had room to scale.
+  ${scalable.length ? `3. More budget next time: ONLY for ${scalable.map(i => "CRM " + i).join(", ")} (delivered in full and every KPI target reached) — say it had room to scale. Never for any other line, and not if the client's report shows it missed a KPI.` : `Do NOT recommend more budget, scaling up or a bigger volume: no line both delivered in full and reached its KPI targets. Full delivery alone is not a reason to ask for more budget when a KPI was missed.`}
   NEVER recommend changing or adding creatives. No other generic advice.`}
 - STRATEGIES (mandatory): if "buying_engine_strategies" is present (campaign served on Buying Engine), ALWAYS give the strategy data in the campaign's section, whatever the type, tone or preferences — the preferences about leaving out metrics do not apply to it. Write a line "**Strategies:**" followed by one "- " bullet per strategy, biggest first: "- **<strategy name>**: <share_pct>% of impressions · <KPI metric> <value>" where the KPI metric is "strategy_kpi_metric" (fall back to CTR for display, VTR for video). Then one short sentence saying which strategy carries the volume and which performs best on the KPI. When "strategies_even_split" is true, the volume is split evenly by design: instead of the bullets write ONE line "**Strategies** (even split): <name> <KPI> <value> · <name> <KPI> <value> · …", best first, and don't comment on the volume. Use the strategy names exactly as given. When "buying_engine_strategies" is absent (no strategy or a single one), say nothing about strategies.${mode === "end" ? ' In the end report, also add a 4th bullet "- **Strategies:** …" in Where it performed.' : ""}
 - BENCHMARK: "market_benchmark" is given for the campaign's main KPI only ("metric"). Compare that KPI to it ONCE, in one short clause, where it adds meaning (e.g. "VTR is **81.7%**, above the 72% we usually see on BNL video"). Say "what we usually see on <format> in <market>", never "benchmark data". Never compare any other metric to what we usually see. Skip it when the gap is tiny (under ~5% relative).
@@ -1610,7 +1676,7 @@ ${mode === "end" ? `- Only when "targeting_insights" is present, include a secti
 - PMP DEALS: when "pmp_deals" is present (the campaign runs on several deals), add one short line in the campaign's section: how many deals are delivering out of the total (for an ended campaign: only the split, from "deals_that_delivered", never "delivering"), the share of impressions of each delivering deal (biggest first, names as given), and name any deal that isn't delivering (e.g. "**2 of 3 deals delivering:** Contexts **72%**, Audience **28%** · Retargeting isn't delivering"). When "pmp_deals" is absent (single deal), never mention deals.
 - BELGIUM FR / NL (PMP only): lines with "belgium_fr_nl_shared_budget" are the French and Dutch PMP versions of the same Belgian campaign. Their budget is fluid: we shift volume between FR and NL. Judge delivery and pacing on the COMBINED figures. If the pair is on track, never call one language line under-pacing or at risk; at most say in passing which side carries more volume. Only flag delivery if the combined pacing or projection is behind. KPIs (CTR, VTR…) are still read per line. Keep ONE SECTION PER CRM ID as usual, never a merged section: each line gets its own header and its own figures, and the delivery bullet adds the combined FR + NL pacing in a short clause (e.g. "- Delivery: **181 200** of 250 000, pacing **104%** · FR + NL combined **106.9%** → on track").
 - BUDGET AT RISK (for a PMP it is measured against the usual 90% finish, not 100%): mention it ONLY when "budget_at_risk_eur" is present. When it's absent there is no budget at risk — don't write "€0 at risk" or "no budget at risk" either. A direct or performance campaign projected at 98% or more will deliver in full (say so: "on track to deliver in full"); a PMP projected at 90% or more is the usual PMP finish, not a risk.
-- NO DAY-BY-DAY STORY: never narrate delivery day by day — no first-day volume vs goal, no "from <date> the line was on or above goal", no daily highs and lows. Speak in cumulative figures (delivered to date or final vs booking, pacing, projection). Same for KPIs: give the cumulative value vs target, never a trend over time ("CTR trend", "went from X on <date> to Y", peaks, weekly lows) and never a comparison with a previous update ("up from X since last week"). The daily data and "flight_insights" are only there to back the recommendations.
+- NO DAY-BY-DAY STORY: never narrate delivery day by day — no first-day volume vs goal, no "from <date> the line was on or above goal", no daily highs and lows. Speak in cumulative figures (delivered to date or final vs booking, pacing, projection). Same for KPIs: give the cumulative value vs target, never a trend over time unless it was asked for in the requests at the top ("CTR trend", "went from X on <date> to Y", peaks, weekly lows) and never a comparison with a previous update ("up from X since last week"). The daily data and "flight_insights" are only there to back the recommendations.
 - ENDED CAMPAIGNS: a finished direct or performance campaign below 100% of its booking is NOT on track — never call it "on track" or "fully delivered". Say it under-delivered and by how much (e.g. "**99.4%** delivered, 17 000 impressions short"). Only 100% is full delivery. For an ended PMP, 90–95% is the usual finish: say so, but don't call it "on track" either.
 - PMP FEES: when "pmp_fee_gap" is true, the PMP line is running just under its daily goal while pacing / projection stay at 90%+. That's the fees, not under pacing: say it in a few words ("slightly under the daily goal, as usual on PMP because of the fees") and never call it under pacing, behind or a gap to watch. More generally, for any PMP line a pacing or projection between 90% and 100% is the usual PMP finish because of fees: say so instead of flagging it.
 - Delivery rules: DIRECT and PERFORMANCE campaigns never deliver or spend more than 100% of the booking — if projected delivery is 100% it means full delivery, possibly ahead of schedule; never talk about over-delivery for direct. PMP campaigns can run ahead of schedule early on, and usually slow down at the end, finishing around 90–95% of the budget because of fees — that is normal, not a problem.
@@ -1620,7 +1686,7 @@ ${mode === "end" ? `- Only when "targeting_insights" is present, include a secti
 - Jira markdown only: **bold**, line breaks, "- " bullets. No # headings, no tables.
 - LENGTH/TONE: ${toneTxt}
 - ${mode === "end" ? "Period: whole flight." : "Focus period: " + (period === "flight" ? "whole flight" : "last " + period + " days") + "."} Today is ${isoDaysAgo(0)}; data is up to yesterday.
-- Output ONLY the comment text.
+- Output the comment text only.${ctx || imgs ? ` Then, ONLY if a request at the top could not be done, or an attached image or file holds nothing usable for it, add a last line "${NOTES}" followed by one short "- " line per problem, in the language of the requests: what was asked, what is missing, and what the image or file actually shows. This part is for ${sig} and is never posted. If everything was done, don't write "${NOTES}" at all.` : ""}
 
 ${(() => {
   const rules = state.rules.filter(x => x.on !== false).map(x => "- " + x.text).join("\n");
@@ -1630,9 +1696,9 @@ ${(() => {
 })()}
 CAMPAIGN DATA (JSON)
 ${JSON.stringify(data, null, 1)}
-${tables || imgs ? "\nCLIENT REPORT — the files below are the CLIENT'S OWN reporting (their ad server or third-party measurement: CM360, DV360, IAS, brand lift…), not Seedtag data. The feedback is read by the CSM, not the client: call it \"the client's report\" (or name the tool: \"the client's CM360 report\"), NEVER \"your report\", \"extra file\" or the file name. When its figures differ from ours (BigQuery), quote theirs as theirs and don't merge the two; a small gap between ad servers is normal and not worth commenting on. When a file says \"applies to: all campaigns\" and the message covers several CRM IDs, use it only in the section of the campaign it clearly matches (advertiser, campaign or placement names in the file); if it matches none or several, quote it once, not in every section.\n" : ""}${tables ? "\nCLIENT REPORT FILES\n" + tables : ""}
+${tables || imgs ? "\nCLIENT REPORT — the files below are the CLIENT'S OWN reporting (their ad server or third-party measurement: CM360, DV360, IAS, brand lift…), not Seedtag data. The feedback is read by the CSM, not the client: call it \"the client's report\" (or name the tool: \"the client's CM360 report\"), NEVER \"your report\", \"extra file\" or the file name. When its figures differ from ours (BigQuery), quote theirs as theirs and don't merge the two; a small gap between ad servers is normal and not worth commenting on. When a file says \"applies to: all campaigns\" and the message covers several CRM IDs, use it only in the section of the campaign it clearly matches (advertiser, campaign or placement names in the file); if it matches none or several, quote it once, not in every section: put the combined figures in a short section of their own after the campaigns (e.g. \"**All SFR lines — IAS**\"), never inside one campaign's section. When the file is split by a column whose values identify the campaigns (placement names…), give each campaign its own figures instead. When \"How to read it\" names the source (e.g. XPLN), use that name.\n" : ""}${tables ? "\nCLIENT REPORT FILES\n" + tables : ""}
 ${imgs ? "\nCLIENT REPORT IMAGES (read them)\n" + imgs : ""}
-${$("#ctx").value.trim() ? "\nFREE CONTEXT FROM OPS\n" + $("#ctx").value.trim() : ""}`;
+${ctx ? `\nREMINDER — the requests to apply first:\n${ctx}` : ""}`;
 }
 async function writeFeedback() {
   caps();
@@ -1640,14 +1706,19 @@ async function writeFeedback() {
   if (!sample) { note("Claude writing is unavailable in this view.", "err"); return; }
   renderFeedbackCard(true);
   try {
-    const opts = { modelTier: "default" };
+    const opts = { modelTier: "default", cache: false }; // no cache: "Regenerate" must write a new text
     const imgs = state.files.filter(f => f.kind === "image").map(f => f.blob);
+    const unmet = [];
     if (imgs.length) {
       const lim = await sample.limits?.().catch(() => null);
-      if (lim?.images) opts.images = imgs; else note("Images can't be sent to Claude here — they were skipped.", "err");
+      if (lim?.images) { opts.images = imgs.slice(0, lim.images.maxCount || imgs.length); if (opts.images.length < imgs.length) unmet.push(`Only the first ${opts.images.length} images could be sent to Claude.`); }
+      else unmet.push("The images can't be sent to Claude in this view: their figures are not in the feedback.");
     }
-    const res = await sample(buildPrompt(), opts);
-    state.feedback = (res.text || "").trim(); state.generated = state.feedback; state.editing = false;
+    const res = await sample(buildPrompt(!!opts.images), opts);
+    const [txt, miss] = (res.text || "").split(NOTES);
+    unmet.push(...String(miss || "").split("\n").map(l => l.replace(/^[\s\-•*]+/, "").trim()).filter(Boolean));
+    state.unmet = unmet;
+    state.feedback = txt.trim(); state.generated = state.feedback; state.editing = false;
     renderFeedbackCard();
     saveHistory();
   } catch (e) {
@@ -2116,7 +2187,7 @@ async function run(opts = {}) {
   const pending = $("#crmInput").value.trim(); if (pending) { addCrms(pending); $("#crmInput").value = ""; }
   if (!state.crms.length) { note("Add at least one CRM ID.", "err"); return; }
   const btn = $("#go"); btn.disabled = true; btn.innerHTML = `<span class="spin"></span>Reading BigQuery & Jira…`;
-  state.histId = null; state.feedback = ""; state.draftId = null; state.histBase = null;
+  state.histId = null; state.unmet = []; state.feedback = ""; state.draftId = null; state.histBase = null;
   $("#main").innerHTML = `<div class="card empty"><div class="relay" aria-hidden="true"><div class="av a1"></div><div class="av a2"></div><div class="av a3"></div><div class="av a4"></div><div class="pkt"><i></i><i></i><i></i></div></div><span class="spin dk"></span>Fetching data for ${state.crms.map(esc).join(", ")}…</div>`;
   try {
     const ids = [...state.crms];
